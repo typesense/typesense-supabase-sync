@@ -1,0 +1,18 @@
+services:
+  postgres:
+    image: supabase/postgres:17.6.1.178
+    ports:
+      - "54329:5432"
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c cron.database_name=postgres
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  typesense:
+    image: typesense/typesense:30.2
+    ports:
+      - "8108:8108"
+    command: "--data-dir /data --api-key=xyz --enable-cors"
+    tmpfs:
+      - /data

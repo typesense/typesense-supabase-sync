@@ -5,4 +5,11 @@ export default defineConfig({
   testTimeout: 120_000,
   hookTimeout: 180_000,
   include: ['tests/**/*.test.ts'],
+  tools: {
+    rspack: {
+      module: {
+        rules: [{ resourceQuery: /raw/, type: 'asset/source' }],
+      },
+    },
+  },
 });

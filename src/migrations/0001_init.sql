@@ -1,0 +1,555 @@
+-- typesense-supabase-sync: outbox-based change capture delivered with pg_net.
+--
+-- Changes are captured into typesense_sync.outbox by row triggers, dispatched in
+-- batches to an HTTP endpoint (the sync Edge Function or a hosted ingest
+-- endpoint) and removed once the endpoint acknowledges them. A pg_cron job
+-- collects pg_net responses, retries failures with backoff and dispatches backlog.
+
+create extension if not exists pg_net with schema extensions;
+create extension if not exists pg_cron;
+
+create table typesense_sync.settings (
+  id boolean primary key default true check (id),
+  kit_version text not null,
+  batch_size int not null default 250 check (batch_size > 0),
+  max_batches int not null default 8 check (max_batches > 0),
+  max_attempts int not null default 20 check (max_attempts > 0),
+  request_timeout_ms int not null default 30000 check (request_timeout_ms > 0)
+);
+
+create table typesense_sync.tables (
+  source regclass primary key,
+  collection text not null,
+  id_column text not null,
+  columns text[],
+  created_at timestamptz not null default now()
+);
+
+create table typesense_sync.outbox (
+  id bigint generated always as identity primary key,
+  collection text not null,
+  document_id text not null,
+  op text not null check (op in ('upsert', 'delete')),
+  document jsonb,
+  status text not null default 'pending' check (status in ('pending', 'in_flight', 'failed')),
+  attempts int not null default 0,
+  next_attempt_at timestamptz not null default now(),
+  request_id bigint,
+  dispatched_at timestamptz,
+  last_error text,
+  xact_id xid8 not null default pg_current_xact_id(),
+  created_at timestamptz not null default now()
+);
+
+create index outbox_document_idx on typesense_sync.outbox (collection, document_id, id);
+create index outbox_due_idx on typesense_sync.outbox (next_attempt_at, id) where status = 'pending';
+create index outbox_request_idx on typesense_sync.outbox (request_id) where status = 'in_flight';
+create index outbox_xact_idx on typesense_sync.outbox (xact_id) where status = 'pending';
+
+alter table typesense_sync.settings enable row level security;
+alter table typesense_sync.tables enable row level security;
+alter table typesense_sync.outbox enable row level security;
+
+-- Document shape -------------------------------------------------------------
+
+create function typesense_sync.build_document(p_row jsonb, p_id_column text, p_columns text[])
+returns jsonb
+language sql immutable
+set search_path = ''
+as $$
+  select coalesce(
+    (
+      select jsonb_object_agg(key, value)
+      from jsonb_each(p_row)
+      where key <> p_id_column and (p_columns is null or key = any (p_columns))
+    ),
+    '{}'::jsonb
+  ) || jsonb_build_object('id', p_row ->> p_id_column)
+$$;
+
+-- Capture --------------------------------------------------------------------
+
+-- Newer events supersede undelivered ones for the same document.
+create function typesense_sync.enqueue(
+  p_collection text, p_document_id text, p_op text, p_document jsonb
+)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from typesense_sync.outbox
+  where collection = p_collection and document_id = p_document_id and status in ('pending', 'failed');
+
+  insert into typesense_sync.outbox (collection, document_id, op, document)
+  values (p_collection, p_document_id, p_op, p_document);
+$$;
+
+-- Row trigger. Arguments: collection, id column, optional column list ('{a,b}').
+create function typesense_sync.capture()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_collection text := tg_argv[0];
+  v_id_column text := tg_argv[1];
+  v_columns text[] := case when tg_nargs > 2 then tg_argv[2]::text[] end;
+  v_old jsonb;
+  v_new jsonb;
+begin
+  if tg_op <> 'INSERT' then
+    v_old := typesense_sync.build_document(to_jsonb(old), v_id_column, v_columns);
+  end if;
+  if tg_op <> 'DELETE' then
+    v_new := typesense_sync.build_document(to_jsonb(new), v_id_column, v_columns);
+  end if;
+
+  if v_old is not null and (v_new is null or v_old ->> 'id' is distinct from v_new ->> 'id') then
+    perform typesense_sync.enqueue(v_collection, v_old ->> 'id', 'delete', null);
+  end if;
+
+  if v_new is not null and v_new is distinct from v_old then
+    perform typesense_sync.enqueue(v_collection, v_new ->> 'id', 'upsert', v_new);
+  end if;
+
+  return null;
+end;
+$$;
+
+-- Delivery -------------------------------------------------------------------
+
+create function typesense_sync.backoff(p_attempts int)
+returns interval
+language sql immutable
+set search_path = ''
+as $$
+  select make_interval(secs => least(power(2, greatest(p_attempts, 1)), 600))
+$$;
+
+-- Sends due outbox rows in batches. Only the oldest undelivered event of a
+-- document is eligible, so a document never has two requests in flight.
+create function typesense_sync.dispatch(
+  p_max_batches int default null,
+  p_current_transaction_only boolean default false
+)
+returns int
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  s typesense_sync.settings;
+  v_url text;
+  v_secret text;
+  v_ids bigint[];
+  v_body jsonb;
+  v_request_id bigint;
+  v_sent int := 0;
+begin
+  select * into s from typesense_sync.settings where id;
+  if not found then
+    return 0;
+  end if;
+
+  select decrypted_secret into v_url from vault.decrypted_secrets where name = 'typesense_sync_endpoint';
+  select decrypted_secret into v_secret from vault.decrypted_secrets where name = 'typesense_sync_secret';
+  if v_url is null then
+    return 0;
+  end if;
+
+  for i in 1..coalesce(p_max_batches, s.max_batches) loop
+    select array_agg(c.id) into v_ids
+    from (
+      select o.id
+      from typesense_sync.outbox o
+      where o.status = 'pending'
+        and o.next_attempt_at <= now()
+        and (not p_current_transaction_only or o.xact_id = pg_current_xact_id())
+        and not exists (
+          select 1
+          from typesense_sync.outbox p
+          where p.collection = o.collection
+            and p.document_id = o.document_id
+            and p.id < o.id
+            and p.status in ('pending', 'in_flight')
+        )
+      order by o.id
+      limit s.batch_size
+      for update of o skip locked
+    ) c;
+
+    exit when v_ids is null;
+
+    select jsonb_build_object(
+      'events',
+      jsonb_agg(
+        jsonb_build_object(
+          'id', o.id,
+          'collection', o.collection,
+          'op', o.op,
+          'document_id', o.document_id,
+          'document', o.document
+        )
+        order by o.id
+      )
+    )
+    into v_body
+    from typesense_sync.outbox o
+    where o.id = any (v_ids);
+
+    v_request_id := net.http_post(
+      url := v_url,
+      body := v_body,
+      headers := jsonb_build_object(
+        'content-type', 'application/json',
+        'x-typesense-sync-secret', coalesce(v_secret, ''),
+        'x-typesense-sync-version', s.kit_version
+      ),
+      timeout_milliseconds := s.request_timeout_ms
+    );
+
+    update typesense_sync.outbox
+    set status = 'in_flight',
+        request_id = v_request_id,
+        dispatched_at = now(),
+        attempts = attempts + 1
+    where id = any (v_ids);
+
+    v_sent := v_sent + cardinality(v_ids);
+  end loop;
+
+  return v_sent;
+end;
+$$;
+
+create function typesense_sync.reschedule(p_ids bigint[], p_error text)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  update typesense_sync.outbox o
+  set status = case when o.attempts >= s.max_attempts then 'failed' else 'pending' end,
+      next_attempt_at = now() + typesense_sync.backoff(o.attempts),
+      request_id = null,
+      last_error = left(p_error, 2000)
+  from typesense_sync.settings s
+  where o.id = any (p_ids) and o.status = 'in_flight';
+$$;
+
+-- Applies pg_net responses: acknowledged rows are deleted, failures are retried.
+-- The endpoint answers 2xx with {"failed": [{"id": <outbox id>, "error": "..."}]}.
+create function typesense_sync.collect()
+returns int
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  r record;
+  f record;
+  v_failed jsonb;
+  v_ids bigint[];
+  v_done int := 0;
+  v_count int;
+begin
+  for r in
+    select h.id, h.status_code, h.timed_out, h.error_msg, h.content
+    from net._http_response h
+    where h.id in (select o.request_id from typesense_sync.outbox o where o.status = 'in_flight')
+  loop
+    select array_agg(o.id) into v_ids
+    from typesense_sync.outbox o
+    where o.request_id = r.id and o.status = 'in_flight';
+
+    if r.status_code between 200 and 299 then
+      begin
+        v_failed := coalesce(r.content::jsonb -> 'failed', '[]'::jsonb);
+      exception when others then
+        v_failed := '[]'::jsonb;
+      end;
+
+      for f in
+        select (e ->> 'id')::bigint as id, coalesce(e ->> 'error', 'unknown error') as error
+        from jsonb_array_elements(v_failed) e
+        where (e ->> 'id')::bigint = any (v_ids)
+      loop
+        perform typesense_sync.reschedule(array[f.id], f.error);
+      end loop;
+
+      delete from typesense_sync.outbox o where o.id = any (v_ids) and o.status = 'in_flight';
+      get diagnostics v_count = row_count;
+      v_done := v_done + v_count;
+    else
+      perform typesense_sync.reschedule(
+        v_ids,
+        coalesce(
+          r.error_msg,
+          case when r.timed_out then 'request timed out' end,
+          format('HTTP %s: %s', r.status_code, left(r.content, 500))
+        )
+      );
+    end if;
+  end loop;
+
+  -- Requests that left the queue but never produced a response.
+  perform typesense_sync.reschedule(array_agg(o.id), 'no response from endpoint')
+  from typesense_sync.outbox o, typesense_sync.settings s
+  where o.status = 'in_flight'
+    and o.dispatched_at < now() - make_interval(secs => s.request_timeout_ms / 1000.0 + 300)
+    and not exists (select 1 from net._http_response h where h.id = o.request_id)
+    and not exists (select 1 from net.http_request_queue q where q.id = o.request_id)
+  having count(*) > 0;
+
+  return v_done;
+end;
+$$;
+
+create function typesense_sync.tick()
+returns int
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not pg_try_advisory_xact_lock(hashtext('typesense_sync.tick')) then
+    return 0;
+  end if;
+  perform typesense_sync.collect();
+  return typesense_sync.dispatch();
+end;
+$$;
+
+-- Statement trigger: sends this transaction's changes right away. pg_net only
+-- queues the request when the transaction commits. Never fails the write.
+create function typesense_sync.kick()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  begin
+    perform typesense_sync.dispatch(null, true);
+  exception when others then
+    raise warning 'typesense_sync: dispatch failed, the cron job will retry: %', sqlerrm;
+  end;
+  return null;
+end;
+$$;
+
+-- Management -----------------------------------------------------------------
+
+create function typesense_sync.set_secret(p_name text, p_value text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_id uuid;
+begin
+  select id into v_id from vault.secrets where name = p_name;
+  if v_id is null then
+    perform vault.create_secret(p_value, p_name, 'typesense-supabase-sync');
+  else
+    perform vault.update_secret(v_id, p_value);
+  end if;
+end;
+$$;
+
+create function typesense_sync.configure(
+  p_endpoint text,
+  p_secret text,
+  p_kit_version text,
+  p_schedule text default '10 seconds'
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into typesense_sync.settings (id, kit_version)
+  values (true, p_kit_version)
+  on conflict (id) do update set kit_version = excluded.kit_version;
+
+  perform typesense_sync.set_secret('typesense_sync_endpoint', p_endpoint);
+  perform typesense_sync.set_secret('typesense_sync_secret', p_secret);
+  perform cron.schedule('typesense-sync', p_schedule, 'select typesense_sync.tick()');
+end;
+$$;
+
+create function typesense_sync.add_table(
+  p_table regclass,
+  p_collection text,
+  p_id_column text default 'id',
+  p_columns text[] default null
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not exists (
+    select 1 from pg_attribute
+    where attrelid = p_table and attname = p_id_column and attnum > 0 and not attisdropped
+  ) then
+    raise exception 'column "%" does not exist on %', p_id_column, p_table;
+  end if;
+
+  insert into typesense_sync.tables (source, collection, id_column, columns)
+  values (p_table, p_collection, p_id_column, p_columns)
+  on conflict (source) do update
+  set collection = excluded.collection, id_column = excluded.id_column, columns = excluded.columns;
+
+  execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
+  execute format('drop trigger if exists typesense_sync_kick on %s', p_table);
+  execute format(
+    'create trigger typesense_sync_capture after insert or update or delete on %s '
+    'for each row execute function typesense_sync.capture(%L, %L%s)',
+    p_table, p_collection, p_id_column,
+    case when p_columns is null then '' else format(', %L', p_columns::text) end
+  );
+  execute format(
+    'create trigger typesense_sync_kick after insert or update or delete on %s '
+    'for each statement execute function typesense_sync.kick()',
+    p_table
+  );
+end;
+$$;
+
+create function typesense_sync.remove_table(p_table regclass)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_collection text;
+begin
+  delete from typesense_sync.tables where source = p_table returning collection into v_collection;
+
+  if exists (select 1 from pg_class where oid = p_table) then
+    execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
+    execute format('drop trigger if exists typesense_sync_kick on %s', p_table);
+  end if;
+
+  if not exists (select 1 from typesense_sync.tables where collection = v_collection) then
+    delete from typesense_sync.outbox where collection = v_collection and status <> 'in_flight';
+  end if;
+end;
+$$;
+
+-- Enqueues one page of existing rows, ordered by the id column. Call again with
+-- the returned last_id until enqueued is 0.
+create function typesense_sync.backfill(p_table regclass, p_after text default null, p_limit int default 1000)
+returns table (enqueued int, last_id text)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  t typesense_sync.tables;
+begin
+  select * into t from typesense_sync.tables where source = p_table;
+  if not found then
+    raise exception '% is not synced, call typesense_sync.add_table first', p_table;
+  end if;
+
+  return query execute format(
+    $q$
+      with page as (
+        select typesense_sync.build_document(to_jsonb(s), %1$L, %2$L::text[]) as doc, s.%1$I as key
+        from %3$s s
+        where %4$s
+        order by s.%1$I
+        limit %5$s
+      ),
+      inserted as (
+        insert into typesense_sync.outbox (collection, document_id, op, document)
+        select %6$L, doc ->> 'id', 'upsert', doc from page order by key
+        returning 1
+      )
+      select
+        (select count(*)::int from inserted),
+        (select key::text from page order by key desc limit 1)
+    $q$,
+    t.id_column,
+    t.columns,
+    p_table,
+    case when p_after is null then 'true' else format('s.%I > %L', t.id_column, p_after) end,
+    p_limit,
+    t.collection
+  );
+end;
+$$;
+
+create function typesense_sync.retry_failed()
+returns int
+language sql
+security definer
+set search_path = ''
+as $$
+  with retried as (
+    update typesense_sync.outbox
+    set status = 'pending', attempts = 0, next_attempt_at = now()
+    where status = 'failed'
+    returning 1
+  )
+  select count(*)::int from retried
+$$;
+
+-- Removes triggers, the cron job and secrets. Dropping the schema is left to the caller.
+create function typesense_sync.teardown()
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  t record;
+begin
+  for t in select source from typesense_sync.tables loop
+    perform typesense_sync.remove_table(t.source);
+  end loop;
+
+  perform cron.unschedule(jobid) from cron.job where jobname = 'typesense-sync';
+  delete from vault.secrets where name in ('typesense_sync_endpoint', 'typesense_sync_secret');
+end;
+$$;
+
+create view typesense_sync.status
+with (security_invoker = true)
+as
+select
+  t.source::text as source,
+  t.collection,
+  count(o.id) filter (where o.status = 'pending') as pending,
+  count(o.id) filter (where o.status = 'in_flight') as in_flight,
+  count(o.id) filter (where o.status = 'failed') as failed,
+  min(o.created_at) as oldest_event_at,
+  (array_agg(o.last_error order by o.id desc) filter (where o.last_error is not null))[1] as last_error
+from typesense_sync.tables t
+left join typesense_sync.outbox o on o.collection = t.collection
+group by t.source, t.collection;
+
+-- Lock down: only privileged roles may call into the schema. Triggers still fire
+-- for every role because trigger functions are checked when the trigger is created.
+do $$
+declare
+  r text;
+begin
+  foreach r in array array['public', 'anon', 'authenticated'] loop
+    if r = 'public' or exists (select 1 from pg_roles where rolname = r) then
+      execute format('revoke all on schema typesense_sync from %s', r);
+      execute format('revoke all on all tables in schema typesense_sync from %s', r);
+      execute format('revoke all on all functions in schema typesense_sync from %s', r);
+      execute format('alter default privileges in schema typesense_sync revoke all on functions from %s', r);
+    end if;
+  end loop;
+end;
+$$;

@@ -3,6 +3,12 @@ import { pluginPublint } from 'rsbuild-plugin-publint';
 
 export default defineConfig({
   plugins: [pluginPublint()],
+  tools: {
+    rspack: {
+      // Inline SQL migrations and Edge Function sources as strings.
+      module: { rules: [{ resourceQuery: /raw/, type: 'asset/source' }] },
+    },
+  },
   lib: [
     {
       format: 'esm',
