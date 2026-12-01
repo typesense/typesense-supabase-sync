@@ -1,0 +1,354 @@
+import { FUNCTION_ENTRYPOINT, FUNCTION_SLUG, functionFiles } from './edge-function/sources.ts';
+import {
+  type CollectionSchema,
+  createTypesenseClient,
+  type TypesenseClient,
+  type TypesenseConfig,
+} from './edge-function/typesense.ts';
+import type { ManagementClient } from './management/client.ts';
+import { appliedVersions, LATEST_SCHEMA_VERSION, migrate } from './migrations/index.ts';
+import { detectIdColumn, inferCollectionSchema, introspectTable } from './schema.ts';
+import { literal, qualifiedTable, type SqlExecutor, textArray } from './sql.ts';
+import { VERSION } from './version.ts';
+
+/** Where Postgres sends change batches. */
+export type DeliveryTarget =
+  | {
+      /** Deploy the bundled Edge Function into the project (the self-hosted kit). */
+      type: 'edge-function';
+      slug?: string;
+      /** Defaults to https://<ref>.supabase.co/functions/v1 */
+      functionsUrl?: string;
+    }
+  | {
+      /** Any endpoint speaking the same protocol, e.g. a hosted Typesense ingest service. */
+      type: 'endpoint';
+      url: string;
+      secret: string;
+    };
+
+export interface ProgressEvent {
+  step: string;
+  message: string;
+}
+
+export interface SyncKitOptions {
+  projectRef: string;
+  management: ManagementClient;
+  typesense: TypesenseConfig;
+  /** Runs SQL. Defaults to the Management API, override with a direct connection if preferred. */
+  sql?: SqlExecutor;
+  onProgress?: (event: ProgressEvent) => void;
+}
+
+export interface InstallOptions {
+  target?: DeliveryTarget;
+  /** pg_cron schedule for retries and backlog, e.g. '10 seconds' or '* * * * *'. */
+  schedule?: string;
+}
+
+export interface AddTableOptions {
+  /** `table` or `schema.table` */
+  table: string;
+  /** Defaults to the table name. */
+  collection?: string;
+  /** Defaults to the single-column primary key. */
+  idColumn?: string;
+  /** Columns to sync. Defaults to every column with a Typesense-compatible type. */
+  columns?: string[];
+  /** Use this schema instead of inferring one. Only used when the collection doesn't exist. */
+  schema?: CollectionSchema;
+  /** Enqueue existing rows. Defaults to true. */
+  backfill?: boolean;
+}
+
+export interface AddTableResult {
+  table: string;
+  collection: string;
+  idColumn: string;
+  columns: string[];
+  skippedColumns: string[];
+  collectionCreated: boolean;
+  backfilled: number;
+}
+
+export interface TableStatus {
+  source: string;
+  collection: string;
+  pending: number;
+  in_flight: number;
+  failed: number;
+  oldest_event_at: string | null;
+  last_error: string | null;
+}
+
+export interface SyncStatus {
+  installed: boolean;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  installedKitVersion: string | null;
+  kitVersion: string;
+  tables: TableStatus[];
+}
+
+export const SECRET_NAMES = {
+  url: 'TYPESENSE_URL',
+  apiKey: 'TYPESENSE_API_KEY',
+  secret: 'TYPESENSE_SYNC_SECRET',
+} as const;
+
+/**
+ * Installs and manages Supabase → Typesense sync for one project.
+ *
+ * Everything goes through the Supabase Management API, so the same class serves the
+ * CLI (personal access token) and an OAuth integration (OAuthTokenProvider).
+ */
+export class SyncKit {
+  readonly typesense: TypesenseClient;
+  readonly #ref: string;
+  readonly #management: ManagementClient;
+  readonly #sql: SqlExecutor;
+  readonly #config: TypesenseConfig;
+  readonly #progress: (event: ProgressEvent) => void;
+
+  constructor(options: SyncKitOptions) {
+    this.#ref = options.projectRef;
+    this.#management = options.management;
+    this.#config = options.typesense;
+    this.typesense = createTypesenseClient(options.typesense);
+    this.#sql = options.sql ?? ((query) => options.management.query(options.projectRef, query));
+    this.#progress = options.onProgress ?? (() => {});
+  }
+
+  get projectRef(): string {
+    return this.#ref;
+  }
+
+  sql<T = Record<string, unknown>>(query: string): Promise<T[]> {
+    return this.#sql<T>(query);
+  }
+
+  /** Installs or upgrades the database objects and the delivery target. Idempotent. */
+  async install(options: InstallOptions = {}): Promise<{ endpoint: string; migrations: number[] }> {
+    const target = options.target ?? { type: 'edge-function' };
+
+    this.#progress({ step: 'typesense', message: 'Checking Typesense connection' });
+    await this.typesense.health();
+
+    this.#progress({ step: 'migrate', message: 'Applying database migrations' });
+    const applied = await migrate(this.#sql);
+
+    let endpoint: string;
+    let secret: string;
+    if (target.type === 'edge-function') {
+      const slug = target.slug ?? FUNCTION_SLUG;
+      secret = randomSecret();
+      this.#progress({ step: 'secrets', message: 'Storing Edge Function secrets' });
+      await this.#management.setSecrets(this.#ref, {
+        [SECRET_NAMES.url]: this.#config.url,
+        [SECRET_NAMES.apiKey]: this.#config.apiKey,
+        [SECRET_NAMES.secret]: secret,
+      });
+      this.#progress({ step: 'function', message: `Deploying Edge Function "${slug}"` });
+      await this.#management.deployFunction(this.#ref, {
+        slug,
+        entrypoint: FUNCTION_ENTRYPOINT,
+        files: [...functionFiles],
+        verifyJwt: false,
+      });
+      const base = target.functionsUrl ?? `https://${this.#ref}.supabase.co/functions/v1`;
+      endpoint = `${base.replace(/\/+$/, '')}/${slug}`;
+    } else {
+      endpoint = target.url;
+      secret = target.secret;
+    }
+
+    this.#progress({ step: 'configure', message: 'Configuring delivery and cron job' });
+    await this.#sql(
+      `select typesense_sync.configure(${literal(endpoint)}, ${literal(secret)}, ${literal(VERSION)}, ${literal(options.schedule ?? '10 seconds')})`,
+    );
+
+    return { endpoint, migrations: applied };
+  }
+
+  /** Creates the collection if needed, attaches triggers and optionally backfills. */
+  async addTable(options: AddTableOptions): Promise<AddTableResult> {
+    const table = qualifiedTable(options.table);
+    const collection = options.collection ?? tableName(options.table);
+
+    this.#progress({ step: 'introspect', message: `Reading columns of ${options.table}` });
+    const columns = await introspectTable(this.#sql, options.table);
+    if (columns.length === 0) throw new Error(`Table ${options.table} has no columns`);
+    const idColumn = options.idColumn ?? detectIdColumn(columns);
+    if (!idColumn) {
+      throw new Error(`${options.table} has no single-column primary key, pass idColumn`);
+    }
+
+    const inferred = inferCollectionSchema(collection, columns, {
+      idColumn,
+      include: options.columns,
+    });
+
+    let collectionCreated = false;
+    if (!(await this.typesense.getCollection(collection))) {
+      this.#progress({ step: 'collection', message: `Creating collection "${collection}"` });
+      await this.typesense.createCollection({
+        ...(options.schema ?? inferred.schema),
+        name: collection,
+      });
+      collectionCreated = true;
+    }
+
+    this.#progress({ step: 'triggers', message: `Attaching triggers to ${options.table}` });
+    await this.#sql(
+      `select typesense_sync.add_table(${literal(table)}::regclass, ${literal(collection)}, ${literal(idColumn)}, ${textArray(inferred.columns)})`,
+    );
+
+    const backfilled = options.backfill === false ? 0 : await this.backfill(options.table);
+
+    return {
+      table,
+      collection,
+      idColumn,
+      columns: inferred.columns,
+      skippedColumns: inferred.skipped,
+      collectionCreated,
+      backfilled,
+    };
+  }
+
+  /** Enqueues every existing row of a synced table. Delivery happens in the background. */
+  async backfill(table: string, options: { pageSize?: number } = {}): Promise<number> {
+    const pageSize = options.pageSize ?? 5000;
+    let after: string | null = null;
+    let total = 0;
+    for (;;) {
+      const rows: { enqueued: number; last_id: string | null }[] = await this.#sql(
+        `select * from typesense_sync.backfill(${literal(qualifiedTable(table))}::regclass, ${literal(after)}, ${pageSize})`,
+      );
+      const page = rows[0];
+      if (!page || page.enqueued === 0 || page.last_id === null) break;
+      total += page.enqueued;
+      after = page.last_id;
+      this.#progress({ step: 'backfill', message: `Enqueued ${total} rows from ${table}` });
+    }
+    await this.#sql('select typesense_sync.tick()');
+    return total;
+  }
+
+  async removeTable(table: string, options: { dropCollection?: boolean } = {}): Promise<void> {
+    const rows = await this.#sql<{ collection: string }>(
+      `select collection from typesense_sync.tables where source = ${literal(qualifiedTable(table))}::regclass`,
+    );
+    await this.#sql(
+      `select typesense_sync.remove_table(${literal(qualifiedTable(table))}::regclass)`,
+    );
+    const collection = rows[0]?.collection;
+    if (options.dropCollection && collection) await this.typesense.deleteCollection(collection);
+  }
+
+  async status(): Promise<SyncStatus> {
+    const versions = await appliedVersions(this.#sql);
+    const schemaVersion = Math.max(0, ...versions);
+    if (schemaVersion === 0) {
+      return {
+        installed: false,
+        schemaVersion,
+        latestSchemaVersion: LATEST_SCHEMA_VERSION,
+        installedKitVersion: null,
+        kitVersion: VERSION,
+        tables: [],
+      };
+    }
+    const [settings] = await this.#sql<{ kit_version: string }>(
+      'select kit_version from typesense_sync.settings',
+    );
+    const tables = await this.#sql<TableStatus>(
+      'select * from typesense_sync.status order by source',
+    );
+    return {
+      installed: true,
+      schemaVersion,
+      latestSchemaVersion: LATEST_SCHEMA_VERSION,
+      installedKitVersion: settings?.kit_version ?? null,
+      kitVersion: VERSION,
+      tables: tables.map((row) => ({
+        ...row,
+        pending: Number(row.pending),
+        in_flight: Number(row.in_flight),
+        failed: Number(row.failed),
+      })),
+    };
+  }
+
+  /** Delivers outstanding changes now instead of waiting for the cron job. */
+  async flush(): Promise<number> {
+    const [row] = await this.#sql<{ tick: number }>('select typesense_sync.tick()');
+    return Number(row?.tick ?? 0);
+  }
+
+  async retryFailed(): Promise<number> {
+    const [row] = await this.#sql<{ retry_failed: number }>('select typesense_sync.retry_failed()');
+    return Number(row?.retry_failed ?? 0);
+  }
+
+  /** Waits until every captured change has been delivered (or has permanently failed). */
+  async waitForIdle(
+    options: { timeoutMs?: number; intervalMs?: number } = {},
+  ): Promise<SyncStatus> {
+    const deadline = Date.now() + (options.timeoutMs ?? 120_000);
+    for (;;) {
+      const status = await this.status();
+      if (status.tables.every((t) => t.pending === 0 && t.in_flight === 0)) return status;
+      if (Date.now() > deadline) throw new Error('Timed out waiting for the outbox to drain');
+      await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 1000));
+    }
+  }
+
+  /** A key that can only search the given collections, safe to ship to browsers. */
+  createSearchKey(collections: string[]): Promise<{ id: number; value: string }> {
+    return this.typesense.createKey({
+      description: `Search-only key for ${collections.join(', ')} (typesense-supabase-sync)`,
+      actions: ['documents:search'],
+      collections,
+    });
+  }
+
+  /** Removes triggers, the schema, the cron job, secrets and the Edge Function. */
+  async uninstall(options: { dropCollections?: boolean; slug?: string } = {}): Promise<void> {
+    const collections = (await this.status()).tables.map((t) => t.collection);
+
+    this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
+    await this.#sql(`
+      do $$
+      begin
+        if to_regprocedure('typesense_sync.teardown()') is not null then
+          perform typesense_sync.teardown();
+        end if;
+      end;
+      $$;
+      drop schema if exists typesense_sync cascade;
+    `);
+
+    this.#progress({ step: 'function', message: 'Deleting Edge Function and secrets' });
+    await this.#management.deleteFunction(this.#ref, options.slug ?? FUNCTION_SLUG);
+    await this.#management.deleteSecrets(this.#ref, Object.values(SECRET_NAMES));
+
+    if (options.dropCollections) {
+      for (const collection of new Set(collections)) {
+        this.#progress({ step: 'collection', message: `Dropping collection "${collection}"` });
+        await this.typesense.deleteCollection(collection);
+      }
+    }
+  }
+}
+
+function tableName(table: string): string {
+  return table.includes('.') ? (table.split('.', 2)[1] ?? table) : table;
+}
+
+function randomSecret(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('');
+}
