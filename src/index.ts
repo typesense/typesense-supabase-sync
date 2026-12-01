@@ -1,1 +1,1 @@
-export { migrations } from './migrations/index.ts';
+export {};

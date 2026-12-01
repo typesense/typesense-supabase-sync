@@ -1,0 +1,181 @@
+// Receives outbox batches from Postgres (via pg_net) and applies them to Typesense.
+// Runtime agnostic: only uses web standard APIs.
+
+import { coerceDocument, type FieldTypes } from './transform.ts';
+import { createTypesenseClient, type TypesenseClient } from './typesense.ts';
+
+export const SECRET_HEADER = 'x-typesense-sync-secret';
+
+export interface SyncEvent {
+  id: number;
+  collection: string;
+  op: 'upsert' | 'delete';
+  document_id: string;
+  document: Record<string, unknown> | null;
+}
+
+export interface FailedEvent {
+  id: number;
+  error: string;
+}
+
+export interface HandlerOptions {
+  typesenseUrl: string;
+  typesenseApiKey: string;
+  secret: string;
+  fetch?: typeof fetch;
+  schemaTtlMs?: number;
+}
+
+const DELETE_CHUNK = 100;
+
+export function createHandler(options: HandlerOptions): (req: Request) => Promise<Response> {
+  const typesense = createTypesenseClient({
+    url: options.typesenseUrl,
+    apiKey: options.typesenseApiKey,
+    fetch: options.fetch,
+  });
+  const schemas = new SchemaCache(typesense, options.schemaTtlMs ?? 60_000);
+
+  return async (req) => {
+    if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405);
+    if (!safeEqual(req.headers.get(SECRET_HEADER) ?? '', options.secret)) {
+      return json({ error: 'unauthorized' }, 401);
+    }
+
+    let events: SyncEvent[];
+    try {
+      events = parseEvents(await req.json());
+    } catch (error) {
+      return json({ error: `invalid payload: ${message(error)}` }, 400);
+    }
+
+    const byCollection = Map.groupBy(events, (event) => event.collection);
+    const results = await Promise.all(
+      [...byCollection].map(([collection, batch]) => apply(typesense, schemas, collection, batch)),
+    );
+    const failed = results.flat();
+    return json({ processed: events.length - failed.length, failed });
+  };
+}
+
+async function apply(
+  typesense: TypesenseClient,
+  schemas: SchemaCache,
+  collection: string,
+  events: SyncEvent[],
+): Promise<FailedEvent[]> {
+  const failAll = (list: SyncEvent[], error: unknown) =>
+    list.map((event) => ({ id: event.id, error: message(error) }));
+
+  let types: FieldTypes | null;
+  try {
+    types = await schemas.get(collection);
+  } catch (error) {
+    return failAll(events, error);
+  }
+  if (!types) return failAll(events, `collection "${collection}" does not exist`);
+
+  const upserts = events.filter((event) => event.op === 'upsert' && event.document);
+  const deletes = events.filter((event) => event.op === 'delete');
+  const failed: FailedEvent[] = [];
+
+  if (upserts.length > 0) {
+    try {
+      const documents = upserts.map((event) =>
+        coerceDocument(event.document as Record<string, unknown>, types),
+      );
+      const results = await typesense.importDocuments(collection, documents, 'upsert');
+      upserts.forEach((event, i) => {
+        const result = results[i];
+        if (!result?.success) failed.push({ id: event.id, error: result?.error ?? 'no result' });
+      });
+    } catch (error) {
+      failed.push(...failAll(upserts, error));
+    }
+    // A type error may mean the schema changed, re-read it next time.
+    if (failed.length > 0) schemas.invalidate(collection);
+  }
+
+  // Backticks can't be escaped in filter values, delete those ids one by one.
+  const filterable = deletes.filter((event) => !event.document_id.includes('`'));
+  const individual = deletes.filter((event) => event.document_id.includes('`'));
+
+  for (let i = 0; i < filterable.length; i += DELETE_CHUNK) {
+    const chunk = filterable.slice(i, i + DELETE_CHUNK);
+    const ids = chunk.map((event) => `\`${event.document_id}\``).join(',');
+    try {
+      await typesense.deleteByFilter(collection, `id:[${ids}]`);
+    } catch (error) {
+      failed.push(...failAll(chunk, error));
+    }
+  }
+  for (const event of individual) {
+    try {
+      await typesense.deleteDocument(collection, event.document_id);
+    } catch (error) {
+      failed.push({ id: event.id, error: message(error) });
+    }
+  }
+
+  return failed;
+}
+
+class SchemaCache {
+  readonly #entries = new Map<string, { types: FieldTypes | null; expires: number }>();
+
+  constructor(
+    private readonly typesense: TypesenseClient,
+    private readonly ttlMs: number,
+  ) {}
+
+  async get(collection: string): Promise<FieldTypes | null> {
+    const cached = this.#entries.get(collection);
+    if (cached && cached.expires > Date.now()) return cached.types;
+    const schema = await this.typesense.getCollection(collection);
+    const types = schema ? new Map(schema.fields.map((field) => [field.name, field.type])) : null;
+    this.#entries.set(collection, { types, expires: Date.now() + (types ? this.ttlMs : 5_000) });
+    return types;
+  }
+
+  invalidate(collection: string): void {
+    this.#entries.delete(collection);
+  }
+}
+
+function parseEvents(body: unknown): SyncEvent[] {
+  const events = (body as { events?: unknown })?.events;
+  if (!Array.isArray(events)) throw new Error('expected {"events": [...]}');
+  for (const event of events) {
+    if (
+      typeof event?.id !== 'number' ||
+      typeof event.collection !== 'string' ||
+      typeof event.document_id !== 'string' ||
+      (event.op !== 'upsert' && event.op !== 'delete')
+    ) {
+      throw new Error(`malformed event ${JSON.stringify(event)?.slice(0, 200)}`);
+    }
+  }
+  return events as SyncEvent[];
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const left = new TextEncoder().encode(a);
+  const right = new TextEncoder().encode(b);
+  let diff = left.length ^ right.length;
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    diff |= (left[i] ?? 0) ^ (right[i] ?? 0);
+  }
+  return diff === 0 && b.length > 0;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

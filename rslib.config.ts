@@ -12,7 +12,7 @@ export default defineConfig({
   lib: [
     {
       format: 'esm',
-      syntax: 'es2023',
+      syntax: 'es2024',
       dts: true,
       source: {
         tsconfigPath: './tsconfig.build.json',

@@ -1,0 +1,122 @@
+import { describe, expect, it } from '@rstest/core';
+import { createHandler, SECRET_HEADER, type SyncEvent } from '../../src/edge-function/handler.ts';
+
+const schema = {
+  name: 'products',
+  fields: [
+    { name: 'title', type: 'string' },
+    { name: 'price', type: 'float' },
+  ],
+};
+
+function fakeTypesense() {
+  const requests: { method: string; url: string; body?: string }[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    requests.push({ method, url, body: init?.body as string | undefined });
+    if (method === 'GET' && url.endsWith('/collections/products')) return Response.json(schema);
+    if (method === 'GET') return Response.json({ message: 'Not Found' }, { status: 404 });
+    if (url.includes('/documents/import')) {
+      const lines = String(init?.body).split('\n');
+      return new Response(
+        lines
+          .map((line) =>
+            JSON.parse(line).title === 'bad'
+              ? JSON.stringify({ success: false, error: 'Field `title` must be a string.' })
+              : JSON.stringify({ success: true }),
+          )
+          .join('\n'),
+      );
+    }
+    if (method === 'DELETE') return Response.json({ num_deleted: 1 });
+    throw new Error(`unexpected ${method} ${url}`);
+  }) as typeof fetch;
+  return { fetchFn, requests };
+}
+
+function post(events: SyncEvent[], secret = 's3cret') {
+  return new Request('http://fn', {
+    method: 'POST',
+    headers: { [SECRET_HEADER]: secret },
+    body: JSON.stringify({ events }),
+  });
+}
+
+describe('edge function handler', () => {
+  it('rejects requests without the shared secret', async () => {
+    const { fetchFn } = fakeTypesense();
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: fetchFn,
+    });
+    expect((await handle(post([], 'wrong'))).status).toBe(401);
+  });
+
+  it('upserts and deletes, reporting per-event failures', async () => {
+    const { fetchFn, requests } = fakeTypesense();
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: fetchFn,
+    });
+
+    const res = await handle(
+      post([
+        {
+          id: 1,
+          collection: 'products',
+          op: 'upsert',
+          document_id: '1',
+          document: { id: '1', title: 'ok', price: '2.5' },
+        },
+        {
+          id: 2,
+          collection: 'products',
+          op: 'upsert',
+          document_id: '2',
+          document: { id: '2', title: 'bad' },
+        },
+        { id: 3, collection: 'products', op: 'delete', document_id: '3', document: null },
+        { id: 4, collection: 'products', op: 'delete', document_id: 'a`b', document: null },
+        { id: 5, collection: 'missing', op: 'upsert', document_id: '5', document: { id: '5' } },
+      ]),
+    );
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.processed).toBe(3);
+    expect(body.failed).toEqual([
+      { id: 2, error: 'Field `title` must be a string.' },
+      { id: 5, error: 'collection "missing" does not exist' },
+    ]);
+
+    const imported = requests.find((r) => r.url.includes('/import'));
+    expect(imported?.body?.split('\n')[0]).toBe('{"id":"1","title":"ok","price":2.5}');
+    expect(
+      decodeURIComponent(requests.find((r) => r.url.includes('filter_by'))?.url ?? ''),
+    ).toContain('filter_by=id:[`3`]');
+    expect(requests.some((r) => r.url.endsWith('/documents/a%60b'))).toBe(true);
+  });
+
+  it('rejects malformed payloads', async () => {
+    const { fetchFn } = fakeTypesense();
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: fetchFn,
+    });
+    const res = await handle(
+      new Request('http://fn', {
+        method: 'POST',
+        headers: { [SECRET_HEADER]: 's3cret' },
+        body: '{}',
+      }),
+    );
+    expect(res.status).toBe(400);
+  });
+});
