@@ -45,32 +45,32 @@ Writes never fail because of the sync. If dispatching fails, the change stays in
 
 Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `--typesense-api-key`, or reads `SUPABASE_PROJECT_REF`, `SUPABASE_ACCESS_TOKEN`, `TYPESENSE_URL` and `TYPESENSE_API_KEY`. Inside a directory linked with `supabase link`, the project ref is picked up automatically. Pass `--yes` to disable prompts, for CI.
 
-| Command | Description |
-| --- | --- |
-| `init [--tables a,b]` | Install into a project and optionally sync tables |
-| `add <table> [--collection] [--id-column] [--columns a,b] [--no-backfill]` | Sync a table |
-| `remove <table> [--drop-collection]` | Stop syncing a table |
-| `backfill <table> [--wait]` | Re-index every row |
-| `status [--json]` | Backlog, failures and the last error per table |
-| `retry` | Retry changes that exhausted their attempts |
-| `upgrade` | Apply new migrations and redeploy the Edge Function |
-| `search-key <collections>` | Create a search-only API key |
-| `uninstall [--drop-collections]` | Remove everything from the project |
+| Command                                                                    | Description                                         |
+| -------------------------------------------------------------------------- | --------------------------------------------------- |
+| `init [--tables a,b]`                                                      | Install into a project and optionally sync tables   |
+| `add <table> [--collection] [--id-column] [--columns a,b] [--no-backfill]` | Sync a table                                        |
+| `remove <table> [--drop-collection]`                                       | Stop syncing a table                                |
+| `backfill <table> [--wait]`                                                | Re-index every row                                  |
+| `status [--json]`                                                          | Backlog, failures and the last error per table      |
+| `retry`                                                                    | Retry changes that exhausted their attempts         |
+| `upgrade`                                                                  | Apply new migrations and redeploy the Edge Function |
+| `search-key <collections>`                                                 | Create a search-only API key                        |
+| `uninstall [--drop-collections]`                                           | Remove everything from the project                  |
 
 ## Schema mapping
 
 When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one.
 
-| Postgres | Typesense |
-| --- | --- |
-| `text`, `varchar`, `char`, `citext`, `uuid`, enums | `string` |
-| `int2`, `int4` | `int32` |
-| `int8` | `int64` |
-| `float4`, `float8`, `numeric` | `float` |
-| `bool` | `bool` |
-| `date`, `timestamp`, `timestamptz` | `int64` (Unix seconds, sortable) |
-| `json`, `jsonb` | `object` (nested fields enabled) |
-| arrays of the above | `type[]` |
+| Postgres                                           | Typesense                        |
+| -------------------------------------------------- | -------------------------------- |
+| `text`, `varchar`, `char`, `citext`, `uuid`, enums | `string`                         |
+| `int2`, `int4`                                     | `int32`                          |
+| `int8`                                             | `int64`                          |
+| `float4`, `float8`, `numeric`                      | `float`                          |
+| `bool`                                             | `bool`                           |
+| `date`, `timestamp`, `timestamptz`                 | `int64` (Unix seconds, sortable) |
+| `json`, `jsonb`                                    | `object` (nested fields enabled) |
+| arrays of the above                                | `type[]`                         |
 
 Other types, such as `bytea`, `tsvector` and PostGIS types, are skipped. To control the schema yourself (facets, sorting, embeddings), create the collection before running `add`. Values are converted using the collection's field types, so `timestamptz` columns can target `int64` fields and numeric strings can target `float`.
 
@@ -85,7 +85,9 @@ import { ManagementClient, personalAccessToken, SyncKit } from 'typesense-supaba
 
 const kit = new SyncKit({
   projectRef: 'abcdefghijklmnop',
-  management: new ManagementClient({ token: personalAccessToken(process.env.SUPABASE_ACCESS_TOKEN!) }),
+  management: new ManagementClient({
+    token: personalAccessToken(process.env.SUPABASE_ACCESS_TOKEN!),
+  }),
   typesense: { url: 'https://xyz.a1.typesense.net', apiKey: process.env.TYPESENSE_API_KEY! },
 });
 
@@ -122,7 +124,9 @@ const tokens = await exchangeCode(client, { code, codeVerifier: pkce.verifier })
 // 3. Later, with tokens loaded from (encrypted) storage
 const token = new OAuthTokenProvider({ client, tokens, onTokens: saveEncrypted });
 const kit = new SyncKit({ projectRef, management: new ManagementClient({ token }), typesense });
-await kit.install({ target: { type: 'endpoint', url: 'https://ingest.example.com/supabase', secret } });
+await kit.install({
+  target: { type: 'endpoint', url: 'https://ingest.example.com/supabase', secret },
+});
 ```
 
 - Tokens are refreshed before they expire, and once more after a `401`. When that fails, `AuthorizationRevokedError` is thrown, which means the user revoked access.
