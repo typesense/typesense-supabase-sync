@@ -1,0 +1,60 @@
+{
+  "name": "typesense-supabase-sync",
+  "description": "Keep Typesense collections in sync with Supabase Postgres tables",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "typesense-supabase-sync": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rslib build",
+    "dev": "rslib build --watch",
+    "typecheck": "tsc --noEmit && deno check src/edge-function/index.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "rstest tests/unit",
+    "test:integration": "rstest tests/integration"
+  },
+  "keywords": [
+    "typesense",
+    "supabase",
+    "postgres",
+    "search",
+    "sync"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/typesense/typesense-supabase-sync.git"
+  },
+  "bugs": "https://github.com/typesense/typesense-supabase-sync/issues",
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@clack/prompts": "^1.9.0",
+    "citty": "^0.2.2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.4.0",
+    "@rslib/core": "^1.0.0",
+    "@rstest/core": "^0.12.0",
+    "@types/node": "^24.12.0",
+    "postgres": "^3.4.7",
+    "rsbuild-plugin-publint": "^0.3.4",
+    "typescript": "^6.0.2"
+  }
+}
