@@ -229,7 +229,7 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
-  it('indexes mixed JSON shapes', async () => {
+  it('indexes mixed JSON shapes and waits for compatible field removal', async () => {
     const table = `${TABLE}_mixed`;
     await sql(`create table ${table}(id int primary key, title text not null, payload jsonb not null);
       insert into ${table} values (1,'one','["a","b"]'), (2,'two','"text"'), (3,'three','{"n":4}')`);
@@ -242,6 +242,21 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
       await sql(`insert into ${table} values (4,'four','null')`);
       await drain();
       expect((await exported(table)).find((r) => r.id === '4')).toEqual({ id: '4', title: 'four' });
+      await expect(kit.addTable({ table, columns: ['payload'] })).rejects.toThrow(
+        'Required collection fields',
+      );
+      await expect(kit.addTable({ table, columns: ['title'], backfill: false })).rejects.toThrow(
+        'requires a backfill',
+      );
+      expect(
+        (
+          await sql(`select columns from typesense_sync.tables where source = '${table}'::regclass`)
+        )[0]?.columns,
+      ).toEqual(['title', 'payload']);
+      await kit.addTable({ table, columns: ['title'] });
+      const rows = await exported(table);
+      expect(rows).toHaveLength(4);
+      for (const row of rows) expect(row).not.toHaveProperty('payload');
     } finally {
       await kit.removeTable(table, { dropCollection: true });
       await sql(`drop table ${table}`);

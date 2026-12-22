@@ -269,11 +269,30 @@ export class SyncKit {
     let collectionCreated = false;
     const installation = await this.#requireInstallation();
     const current = await this.typesense.getCollection(collection);
+    const [previous] = await this.#sql<{ columns: string[] | null }>(
+      `select columns from typesense_sync.tables where source = ${literal(table)}::regclass`,
+    );
+    const narrowing =
+      previous &&
+      (previous.columns === null || previous.columns.some((name) => !columns.includes(name)));
+    if (narrowing && options.backfill === false)
+      throw new Error('Removing synced fields requires a backfill to clear historical documents');
     if (current && current.name !== collection)
       throw new Error(`Collection aliases are not supported. Use "${current.name}" directly`);
     const owner = current?.metadata?.typesense_supabase_sync;
     if (owner !== undefined && owner !== installation.installation_id)
       throw new Error('Collection belongs to another sync installation');
+    const missing = (current ?? schema).fields.filter(
+      (field) =>
+        !field.optional &&
+        !('embed' in field) &&
+        field.name !== 'id' &&
+        !columns.some((name) => field.name === name || field.name.startsWith(`${name}.`)),
+    );
+    if (missing.length)
+      throw new Error(
+        `Required collection fields missing: ${missing.map((f) => f.name).join(', ')}. Update the collection schema or rebuild it before syncing.`,
+      );
     if (!current) {
       this.#progress({ step: 'collection', message: `Creating collection "${collection}"` });
       await this.typesense.createCollection({
@@ -291,6 +310,7 @@ export class SyncKit {
 
     const backfilled = options.backfill === false ? 0 : await this.backfill(options.table);
 
+    if (narrowing) await this.waitForIdle({ table: options.table, throwOnFailed: true });
     return { ...preview, collectionCreated, backfilled };
   }
 

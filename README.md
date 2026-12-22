@@ -69,6 +69,8 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 
 Use one physical collection per source table. Collection aliases and collections marked as owned by another installation are rejected. For tables with the same name in different schemas, use `add --collection` to give each a distinct collection. Remove an existing mapping before changing its collection or document ID.
 
+When removing columns with `add --columns`, the kit requires a backfill and waits for delivery. If the collection still requires an omitted field, update the collection schema or rebuild the collection first. For sensitive changes, restrict search access until you verify the stored documents. A backfill only updates rows that still exist in Postgres.
+
 The kit marks collections it creates with an installation ID in `metadata.typesense_supabase_sync`. The `--drop-collection` and `--drop-collections` options only delete collections with that installation's marker. Pre-existing collections are preserved.
 
 When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one. The column must be `NOT NULL` and have an immediate, non-partial unique index on that column alone. If you select another column as the identifier, the original `id` field is omitted.
