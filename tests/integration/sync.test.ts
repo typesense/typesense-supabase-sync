@@ -374,6 +374,30 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect(management.calls).toHaveLength(0);
   });
 
+  it('preserves pre-existing and replaced collections when asked to drop kit resources', async () => {
+    const schema = {
+      name: COLLECTION,
+      fields: [{ name: 'title', type: 'string' }],
+      metadata: { app: 'example' },
+    };
+    await kit.install({ target: { type: 'endpoint', url: fn.url, secret: SECRET } });
+    await kit.typesense.createCollection(schema);
+    const options = { table: TABLE, collection: COLLECTION, schema, backfill: false };
+    expect((await kit.addTable(options)).collectionCreated).toBe(false);
+    await kit.removeTable(TABLE, { dropCollection: true });
+    expect((await kit.typesense.getCollection(COLLECTION))?.metadata).toEqual({ app: 'example' });
+    await kit.typesense.deleteCollection(COLLECTION);
+    expect((await kit.addTable(options)).collectionCreated).toBe(true);
+    expect((await kit.typesense.getCollection(COLLECTION))?.metadata).toMatchObject({
+      app: 'example',
+    });
+    await kit.typesense.deleteCollection(COLLECTION);
+    await kit.typesense.createCollection(schema);
+    await kit.uninstall({ dropCollections: true });
+    expect(await kit.typesense.getCollection(COLLECTION)).not.toBeNull();
+    await kit.typesense.deleteCollection(COLLECTION);
+  });
+
   it('protects existing functions and secrets and cleans up a custom deployment', async () => {
     management.functions.set('typesense-sync', 'preexisting');
     management.secrets.add('TYPESENSE_API_KEY');

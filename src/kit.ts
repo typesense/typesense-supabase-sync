@@ -143,6 +143,12 @@ export class SyncKit {
     return installation;
   }
 
+  async #requireInstallation(): Promise<Installation> {
+    const installation = await this.#installation();
+    if (!installation) throw new Error('Complete installation before managing collections');
+    return installation;
+  }
+
   async #reserveTarget(target: DeliveryTarget, slug: string | null): Promise<void> {
     const existing = await this.#installation();
     if (existing && (existing.target !== target.type || existing.function_slug !== slug)) {
@@ -242,11 +248,14 @@ export class SyncKit {
     });
 
     let collectionCreated = false;
+    const installation = await this.#requireInstallation();
     if (!(await this.typesense.getCollection(collection))) {
       this.#progress({ step: 'collection', message: `Creating collection "${collection}"` });
+      const schema = options.schema ?? inferred.schema;
       await this.typesense.createCollection({
-        ...(options.schema ?? inferred.schema),
+        ...schema,
         name: collection,
+        metadata: { ...schema.metadata, typesense_supabase_sync: installation.installation_id },
       });
       collectionCreated = true;
     }
@@ -291,15 +300,35 @@ export class SyncKit {
     return total;
   }
 
+  async #dropOwnedCollection(name: string, installation: Installation): Promise<void> {
+    const collection = await this.typesense.getCollection(name);
+    if (!collection) return;
+    if (
+      collection.name !== name ||
+      collection.metadata?.typesense_supabase_sync !== installation.installation_id
+    ) {
+      this.#progress({
+        step: 'collection',
+        message: `Keeping externally managed collection "${name}"`,
+      });
+      return;
+    }
+    this.#progress({ step: 'collection', message: `Dropping collection "${name}"` });
+    await this.typesense.deleteCollection(name);
+  }
+
   async removeTable(table: string, options: { dropCollection?: boolean } = {}): Promise<void> {
     const rows = await this.#sql<{ collection: string }>(
       `select collection from typesense_sync.tables where source = ${literal(qualifiedTable(table))}::regclass`,
     );
+    const collection = rows[0]?.collection;
+    if (!collection) return;
+    if (options.dropCollection) {
+      await this.#dropOwnedCollection(collection, await this.#requireInstallation());
+    }
     await this.#sql(
       `select typesense_sync.remove_table(${literal(qualifiedTable(table))}::regclass)`,
     );
-    const collection = rows[0]?.collection;
-    if (options.dropCollection && collection) await this.typesense.deleteCollection(collection);
   }
 
   async status(table?: string): Promise<SyncStatus> {
@@ -410,15 +439,14 @@ export class SyncKit {
       if (names.length) await this.#management.deleteSecrets(this.#ref, names);
     }
 
-    this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
-    await this.#sql('select typesense_sync.teardown(); drop schema typesense_sync cascade;');
-
-    if (options.dropCollections) {
+    if (options.dropCollections && installation) {
       for (const { collection } of status.tables) {
-        this.#progress({ step: 'collection', message: `Dropping collection "${collection}"` });
-        await this.typesense.deleteCollection(collection);
+        await this.#dropOwnedCollection(collection, installation);
       }
     }
+
+    this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
+    await this.#sql('select typesense_sync.teardown(); drop schema typesense_sync cascade;');
   }
 }
 

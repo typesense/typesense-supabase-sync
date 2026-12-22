@@ -32,6 +32,7 @@ export interface TypesenseField {
 export interface CollectionSchema {
   name: string;
   fields: TypesenseField[];
+  metadata?: Record<string, unknown>;
   enable_nested_fields?: boolean;
   default_sorting_field?: string;
   num_documents?: number;

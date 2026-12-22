@@ -175,7 +175,10 @@ const remove = defineCommand({
   meta: { name: 'remove', description: 'Stop syncing a table' },
   args: {
     table: { type: 'positional', required: true },
-    'drop-collection': { type: 'boolean', description: 'Also delete the Typesense collection' },
+    'drop-collection': {
+      type: 'boolean',
+      description: 'Also delete the collection if created by this installation',
+    },
     ...connectionArgs,
   },
   async run({ args }) {
@@ -252,7 +255,7 @@ const uninstall = defineCommand({
     ...connectionArgs,
     'drop-collections': {
       type: 'boolean',
-      description: 'Also delete synced Typesense collections',
+      description: 'Also delete synced collections created by this installation',
     },
   },
   async run({ args }) {
@@ -260,7 +263,7 @@ const uninstall = defineCommand({
     if (!args.yes) {
       const ok = unwrap(
         await p.confirm({
-          message: `Remove typesense-supabase-sync from project ${kit.projectRef}?${args['drop-collections'] ? ' Collections will be deleted.' : ''}`,
+          message: `Remove typesense-supabase-sync from project ${kit.projectRef}?${args['drop-collections'] ? ' Kit-created collections will be deleted.' : ''}`,
           initialValue: false,
         }),
       );

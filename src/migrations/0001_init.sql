@@ -532,15 +532,17 @@ declare
   v_collection text;
 begin
   delete from typesense_sync.tables where source = p_table returning collection into v_collection;
+  if not found then
+    return;
+  end if;
 
   if exists (select 1 from pg_class where oid = p_table) then
     execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
     execute format('drop trigger if exists typesense_sync_kick on %s', p_table);
   end if;
 
-  if not exists (select 1 from typesense_sync.tables where collection = v_collection) then
-    delete from typesense_sync.outbox where collection = v_collection and status <> 'in_flight';
-  end if;
+  -- Do not retry old requests after this collection has been disconnected.
+  delete from typesense_sync.outbox where collection = v_collection;
 end;
 $$;
 
