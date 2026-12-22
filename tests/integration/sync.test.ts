@@ -104,6 +104,17 @@ afterAll(async () => {
 });
 
 describe('Postgres → pg_net → Edge Function → Typesense', () => {
+  it('refuses an unrelated namespace even if it contains a migrations table', async () => {
+    await sql('create schema typesense_sync; create table typesense_sync.migrations (value text)');
+    try {
+      await expect(kit.install()).rejects.toThrow('not owned');
+      await expect(kit.uninstall()).rejects.toThrow('not owned');
+      await sql('select value from typesense_sync.migrations');
+    } finally {
+      await sql('drop table typesense_sync.migrations; drop schema typesense_sync');
+    }
+  });
+
   it('installs and backfills existing rows', async () => {
     const installed = await kit.install({
       target: { type: 'endpoint', url: fn.url, secret: SECRET },
@@ -263,10 +274,13 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
-  it('rejects aliases', async () => {
+  it('rejects aliases and preserves unrelated triggers on add and remove', async () => {
     const table = `${TABLE}_alias`;
     const alias = `${table}_view`;
-    await sql(`create table ${table}(id int primary key,title text)`);
+    const trigger = `create trigger typesense_sync_capture before insert on ${table}
+      for each row execute function ${table}()`;
+    await sql(`create table ${table}(id int primary key,title text);
+      create function ${table}() returns trigger language plpgsql as $$ begin return new; end $$`);
     const request = (method: string) =>
       fetch(`${TYPESENSE.url}/aliases/${alias}`, {
         method,
@@ -276,10 +290,17 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     try {
       expect((await request('PUT')).ok).toBe(true);
       await expect(kit.addTable({ table, collection: alias })).rejects.toThrow('aliases');
+      await sql(trigger);
+      await expect(kit.addTable({ table })).rejects.toThrow('outside this installation');
+      await sql(`drop trigger typesense_sync_capture on ${table}`);
+      await kit.addTable({ table });
+      await sql(`drop trigger typesense_sync_capture on ${table}; ${trigger}`);
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop trigger typesense_sync_capture on ${table}`);
     } finally {
       await request('DELETE');
       await kit.removeTable(table, { dropCollection: true });
-      await sql(`drop table ${table}`);
+      await sql(`drop table ${table}; drop function ${table}()`);
     }
   });
 
@@ -654,6 +675,15 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect([...management.functions]).toEqual([['typesense-sync', 'preexisting']]);
     expect([...management.secrets]).toEqual(['OTHER_SECRET']);
     expect(management.calls).toContain('DELETE /v1/projects/local/functions/custom-sync');
+  });
+
+  it('keeps unrelated objects added to the sync schema after install', async () => {
+    await kit.install({ target: { type: 'endpoint', url: fn.url, secret: SECRET } });
+    await sql('create table typesense_sync.unrelated (id int)');
+    await kit.uninstall();
+    await sql(
+      'select id from typesense_sync.unrelated; drop table typesense_sync.unrelated; drop schema typesense_sync',
+    );
   });
 
   it('preserves a replacement function with the same slug', async () => {

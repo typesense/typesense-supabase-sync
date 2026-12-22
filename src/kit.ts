@@ -7,6 +7,7 @@ import {
 } from './edge-function/typesense.ts';
 import type { ManagementClient } from './management/client.ts';
 import { appliedVersions, LATEST_SCHEMA_VERSION, migrate } from './migrations/index.ts';
+import uninstallSql from './migrations/uninstall.sql?raw';
 import { detectIdColumn, inferCollectionSchema, introspectTable } from './schema.ts';
 import { literal, qualifiedTable, type SqlExecutor, textArray } from './sql.ts';
 import { VERSION } from './version.ts';
@@ -532,7 +533,7 @@ export class SyncKit {
     }
 
     this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
-    await this.#sql('select typesense_sync.teardown(); drop schema typesense_sync cascade;');
+    await this.#sql(uninstallSql);
   }
 }
 

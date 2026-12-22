@@ -15,15 +15,15 @@ describe('migrations', () => {
 
   it('applies only pending migrations in transactions', async () => {
     const statements: string[] = [];
-    const sql = async (query: string) => {
+    const sql = async <T>(query: string) => {
       statements.push(query);
-      return [];
+      return [{ present: false }] as T[];
     };
     expect(await migrate(sql)).toEqual([1]);
     expect(statements.at(-1)).toMatch(/^begin;[\s\S]*commit;$/);
 
     const upToDate = async <T>(query: string) =>
-      (query.startsWith('select version') ? [{ version: 1 }] : []) as T[];
+      (query.startsWith('select version') ? [{ version: 1 }] : [{ present: true }]) as T[];
     expect(await migrate(upToDate)).toEqual([]);
   });
 

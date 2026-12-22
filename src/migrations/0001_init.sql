@@ -5,6 +5,15 @@
 -- endpoint) and removed once the endpoint acknowledges them. A pg_cron job
 -- collects pg_net responses, retries failures with backoff and dispatches backlog.
 
+-- The initial migration owns a fresh namespace or fails atomically.
+create schema typesense_sync;
+create table typesense_sync.migrations (
+  version int primary key,
+  name text not null,
+  applied_at timestamptz not null default now()
+);
+comment on table typesense_sync.migrations is 'typesense-supabase-sync';
+
 create extension if not exists pg_net with schema extensions;
 create extension if not exists pg_cron;
 
@@ -509,6 +518,15 @@ begin
   ) then
     raise exception 'Document id "%" on % must be NOT NULL with an immediate, non-partial, single-column UNIQUE index', p_id_column, p_table;
   end if;
+  if exists (
+    select 1 from pg_trigger
+    where tgrelid = p_table and (
+      (tgname = 'typesense_sync_capture' and tgfoid <> 'typesense_sync.capture()'::regprocedure)
+      or (tgname = 'typesense_sync_kick' and tgfoid <> 'typesense_sync.kick()'::regprocedure)
+    )
+  ) then
+    raise exception 'A sync trigger name on % is already in use outside this installation', p_table;
+  end if;
   if exists (select 1 from typesense_sync.tables where collection = p_collection and source <> p_table) then
     raise exception 'Collection "%" is already synced from another table', p_collection;
   end if;
@@ -572,8 +590,15 @@ begin
   end if;
 
   if exists (select 1 from pg_class where oid = p_table) then
-    execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
-    execute format('drop trigger if exists typesense_sync_kick on %s', p_table);
+    execute format('lock table %s in share row exclusive mode', p_table);
+    if exists (select 1 from pg_trigger where tgrelid = p_table
+      and tgname = 'typesense_sync_capture' and tgfoid = 'typesense_sync.capture()'::regprocedure) then
+      execute format('drop trigger typesense_sync_capture on %s', p_table);
+    end if;
+    if exists (select 1 from pg_trigger where tgrelid = p_table
+      and tgname = 'typesense_sync_kick' and tgfoid = 'typesense_sync.kick()'::regprocedure) then
+      execute format('drop trigger typesense_sync_kick on %s', p_table);
+    end if;
   end if;
 
   -- Do not retry old requests after this collection has been disconnected.
