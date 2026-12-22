@@ -83,6 +83,7 @@ create function typesense_sync.build_document(p_row anyelement, p_id_column text
 returns jsonb
 language plpgsql stable
 set search_path = ''
+set timezone = 'UTC'
 as $$
 declare
   v_fields text;
@@ -587,6 +588,7 @@ returns table (enqueued int, last_id text)
 language plpgsql
 security definer
 set search_path = ''
+set timezone = 'UTC'
 as $$
 declare
   t typesense_sync.tables;

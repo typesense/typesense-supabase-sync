@@ -208,7 +208,7 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
-  it('projects before JSON conversion', async () => {
+  it('projects before JSON conversion and keeps timestamp IDs stable across time zones', async () => {
     const table = `${TABLE}_zone`;
     await sql(`create table ${table}(id timestamptz primary key, title text, ignored json);
       insert into ${table} values ('2024-01-01 00:00:00+00','old','{"v":"a\\u0000b"}')`);
@@ -217,6 +217,12 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
       await drain();
       const id = '2024-01-01T00:00:00+00:00';
       expect(await exported(table)).toEqual([{ id, title: 'old' }]);
+      await sql(`set local timezone='America/New_York'; update ${table} set title='new'`);
+      await drain();
+      expect(await exported(table)).toEqual([{ id, title: 'new' }]);
+      await sql(`set local timezone='Asia/Bangkok'; delete from ${table}`);
+      await drain();
+      expect(await exported(table)).toEqual([]);
     } finally {
       await kit.removeTable(table, { dropCollection: true });
       await sql(`drop table ${table}`);
