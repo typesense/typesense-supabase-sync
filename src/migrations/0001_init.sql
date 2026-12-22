@@ -43,6 +43,7 @@ create table typesense_sync.settings (
 
 create table typesense_sync.tables (
   source regclass primary key,
+  source_name text not null,
   collection text not null unique,
   id_column text not null,
   columns text[],
@@ -527,6 +528,12 @@ begin
   ) then
     raise exception 'A sync trigger name on % is already in use outside this installation', p_table;
   end if;
+  if exists (
+    select 1 from typesense_sync.tables t
+    where t.source_name = p_table::text and not exists (select 1 from pg_class where oid = t.source)
+  ) then
+    raise exception 'Remove the stale sync for % before adding the recreated table', p_table;
+  end if;
   if exists (select 1 from typesense_sync.tables where collection = p_collection and source <> p_table) then
     raise exception 'Collection "%" is already synced from another table', p_collection;
   end if;
@@ -555,9 +562,10 @@ begin
   execute format('lock table %s in share row exclusive mode', p_table);
   perform typesense_sync.validate_table(p_table, p_id_column, p_collection);
 
-  insert into typesense_sync.tables (source, collection, id_column, columns)
-  values (p_table, p_collection, p_id_column, p_columns)
-  on conflict (source) do update set columns = excluded.columns;
+  insert into typesense_sync.tables (source, source_name, collection, id_column, columns)
+  select p_table, format('%I.%I', n.nspname, c.relname), p_collection, p_id_column, p_columns
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = p_table
+  on conflict (source) do update set columns = excluded.columns, source_name = excluded.source_name;
 
   execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
   execute format('drop trigger if exists typesense_sync_kick on %s', p_table);
@@ -705,7 +713,8 @@ create view typesense_sync.status
 with (security_invoker = true)
 as
 select
-  t.source::text as source,
+  case when c.oid is null then t.source_name else t.source::text end as source,
+  c.oid is null as source_missing,
   t.collection,
   count(o.id) filter (where o.status = 'pending') as pending,
   count(o.id) filter (where o.status = 'in_flight') as in_flight,
@@ -713,8 +722,9 @@ select
   min(o.created_at) as oldest_event_at,
   (array_agg(o.last_error order by o.id desc) filter (where o.last_error is not null))[1] as last_error
 from typesense_sync.tables t
+left join pg_class c on c.oid = t.source
 left join typesense_sync.outbox o on o.collection = t.collection
-group by t.source, t.collection;
+group by t.source, t.collection, c.oid;
 
 -- Lock down: only privileged roles may call into the schema. Triggers still fire
 -- for every role because trigger functions are checked when the trigger is created.

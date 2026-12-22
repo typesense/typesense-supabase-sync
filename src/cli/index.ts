@@ -91,6 +91,12 @@ function printStatus(status: SyncStatus) {
     return;
   }
   for (const t of status.tables) {
+    if (t.source_missing) {
+      p.log.error(
+        `${t.source} → ${t.collection} · source dropped. Remove the mapping before re-adding it.`,
+      );
+      continue;
+    }
     const lines = [
       `pending ${t.pending} · in flight ${t.in_flight} · failed ${t.failed}`,
       t.oldest_event_at ? `oldest change ${t.oldest_event_at}` : 'up to date',

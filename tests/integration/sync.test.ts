@@ -304,6 +304,31 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('identifies and removes the original mapping after a drop and recreate', async () => {
+    const table = `${TABLE}_recreate`;
+    const create = `create table ${table}(id int primary key,title text)`;
+    await sql(create);
+    try {
+      await kit.addTable({ table });
+      await sql(`drop table ${table}`);
+      expect((await kit.status(table)).tables[0]?.source_missing).toBe(true);
+      await sql(create);
+      await expect(kit.addTable({ table, collection: `${table}_other` })).rejects.toThrow(
+        'stale sync',
+      );
+      expect((await kit.status()).tables.find((t) => t.collection === table)).toMatchObject({
+        source_missing: true,
+        source: `public.${table}`,
+      });
+      await kit.removeTable(table);
+      await kit.addTable({ table });
+      expect((await kit.status(table)).tables[0]?.source_missing).toBe(false);
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table ${table}`);
+    }
+  });
+
   it('checks document ID constraints before any collection or trigger is created', async () => {
     const table = `${TABLE}_ids`;
     await sql(`create table public.${table} (

@@ -78,6 +78,7 @@ export interface AddTableResult extends TablePreview {
 
 export interface TableStatus {
   source: string;
+  source_missing: boolean;
   collection: string;
   pending: number;
   in_flight: number;
@@ -355,18 +356,22 @@ export class SyncKit {
   }
 
   async removeTable(table: string, options: { dropCollection?: boolean } = {}): Promise<void> {
-    const rows = await this.#sql<{ collection: string }>(
-      `select collection from typesense_sync.tables where source = ${literal(qualifiedTable(table))}::regclass`,
+    const name = literal(qualifiedTable(table));
+    const rows = await this.#sql<{ collection: string; oid: string }>(
+      `select collection, source::oid::text as oid from typesense_sync.tables t
+       where source = to_regclass(${name}) or (
+         not exists (select 1 from pg_class where oid = t.source)
+         and parse_ident(source_name) = parse_ident(${name})
+       )`,
     );
-    const collection = rows[0]?.collection;
-    if (!collection) return;
+    if (rows.length > 1) throw new Error('Ambiguous mapping for this table name');
+    if (!rows[0]) return;
+    const { collection, oid } = rows[0];
     await this.#revokeSearchKeys(collection);
     if (options.dropCollection) {
       await this.#dropOwnedCollection(collection, await this.#requireInstallation());
     }
-    await this.#sql(
-      `select typesense_sync.remove_table(${literal(qualifiedTable(table))}::regclass)`,
-    );
+    await this.#sql(`select typesense_sync.remove_table(${literal(oid)}::oid::regclass)`);
   }
 
   async status(table?: string): Promise<SyncStatus> {
@@ -385,7 +390,11 @@ export class SyncKit {
     const [settings] = await this.#sql<{ kit_version: string }>(
       'select kit_version from typesense_sync.settings',
     );
-    const where = table ? `where source = ${literal(qualifiedTable(table))}::regclass::text` : '';
+    const name = table && literal(qualifiedTable(table));
+    const where = name
+      ? `where (source_missing and parse_ident(source) = parse_ident(${name}))
+           or (not source_missing and source = to_regclass(${name})::text)`
+      : '';
     const tables = await this.#sql<TableStatus>(
       `select * from typesense_sync.status ${where} order by source`,
     );
@@ -427,7 +436,7 @@ export class SyncKit {
     const deadline = Date.now() + (options.timeoutMs ?? 120_000);
     for (;;) {
       const status = await this.status(options.table);
-      if (options.table && !status.tables.length) {
+      if (options.table && (!status.tables.length || status.tables.some((t) => t.source_missing))) {
         throw new Error(`${options.table} is no longer synced`);
       }
       if (status.tables.every((t) => t.pending === 0 && t.in_flight === 0)) {
