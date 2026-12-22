@@ -118,6 +118,42 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect(docs[0]).not.toHaveProperty('tags');
   });
 
+  it.each([-2, 1000])(
+    'backfills across concurrent deletes and edits moving id -2 to %i',
+    async (id) => {
+      await sql(`insert into public.${TABLE} (id, title) values (-2, 'old'), (-1, 'deleted')`);
+      await drain();
+      const writer = connect();
+      let backfill: Promise<number> | undefined;
+      try {
+        const [reader] = await db`select pg_backend_pid() as pid`;
+        await writer.db.begin(async (tx) => {
+          await tx`update public.${tx(TABLE)} set id = ${id}, title = 'edited' where id = -2`;
+          await tx`delete from public.${tx(TABLE)} where id = -1`;
+          backfill = kit.backfill(TABLE, { pageSize: 2 });
+          const deadline = Date.now() + 5000;
+          for (;;) {
+            const [row] =
+              await tx`select pg_backend_pid() = any(pg_blocking_pids(${reader?.pid})) as blocked`;
+            if (row?.blocked) break;
+            if (Date.now() > deadline) throw new Error('Backfill did not wait for the writer');
+            await sleep(20);
+          }
+        });
+        expect(await backfill).toBe(4);
+        await drain();
+        const docs = await documents();
+        expect(docs).toHaveLength(4);
+        expect(docs.find((d) => d.id === String(id))?.title).toBe('edited');
+        expect(docs.some((d) => d.id === '-1')).toBe(false);
+      } finally {
+        await writer.db.end();
+        await sql(`delete from public.${TABLE} where id < 0 or id = 1000`);
+        await drain();
+      }
+    },
+  );
+
   it('syncs inserts, updates and deletes', async () => {
     await sql(`
       insert into public.${TABLE} (title, price) values ('Desk', 200);

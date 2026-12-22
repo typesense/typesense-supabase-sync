@@ -445,7 +445,7 @@ end;
 $$;
 
 -- Enqueues one page of existing rows, ordered by the id column. Call again with
--- the returned last_id until enqueued is 0.
+-- the returned last_id until it is null. A concurrent delete can empty a page.
 create function typesense_sync.backfill(p_table regclass, p_after text default null, p_limit int default 1000)
 returns table (enqueued int, last_id text)
 language plpgsql
@@ -462,16 +462,24 @@ begin
 
   return query execute format(
     $q$
-      with page as (
-        select typesense_sync.build_document(to_jsonb(s), %1$L, %2$L::text[]) as doc, s.%1$I as key
+      -- Freeze the cursor before waiting for writers. An id change must not
+      -- advance the cursor past rows that weren't part of this page.
+      with page as materialized (
+        select s.%1$I as key
         from %3$s s
         where %4$s
         order by s.%1$I
         limit %5$s
       ),
+      locked as (
+        select typesense_sync.build_document(to_jsonb(s), %1$L, %2$L::text[]) as doc, page.key
+        from page join %3$s s on s.%1$I = page.key
+        order by page.key
+        for share of s
+      ),
       inserted as (
         insert into typesense_sync.outbox (collection, document_id, op, document)
-        select %6$L, doc ->> 'id', 'upsert', doc from page order by key
+        select %6$L, doc ->> 'id', 'upsert', doc from locked order by key
         returning 1
       )
       select

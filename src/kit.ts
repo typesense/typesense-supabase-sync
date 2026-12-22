@@ -220,6 +220,8 @@ export class SyncKit {
   /** Enqueues every existing row of a synced table. Delivery happens in the background. */
   async backfill(table: string, options: { pageSize?: number } = {}): Promise<number> {
     const pageSize = options.pageSize ?? 5000;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1)
+      throw new Error('Invalid backfill page size');
     let after: string | null = null;
     let total = 0;
     for (;;) {
@@ -227,7 +229,8 @@ export class SyncKit {
         `select * from typesense_sync.backfill(${literal(qualifiedTable(table))}::regclass, ${literal(after)}, ${pageSize})`,
       );
       const page = rows[0];
-      if (!page || page.enqueued === 0 || page.last_id === null) break;
+      if (!page) throw new Error('Missing backfill result');
+      if (page.last_id === null) break;
       total += page.enqueued;
       after = page.last_id;
       this.#progress({ step: 'backfill', message: `Enqueued ${total} rows from ${table}` });

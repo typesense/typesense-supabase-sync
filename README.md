@@ -30,7 +30,7 @@ flowchart LR
 - **Dispatch.** A statement-level trigger sends the transaction's changes with `pg_net`. The HTTP request is only queued if the transaction commits, so rolled-back writes never reach Typesense.
 - **Acknowledge.** The Edge Function upserts in bulk (JSONL import) and deletes by id, then replies with any events that failed. Every few seconds the cron job reads the `pg_net` responses, deletes delivered events, and reschedules failures with exponential backoff. Requests that time out or get lost are retried as well.
 - **Ordering.** Only the oldest undelivered event of a document can be in flight, so an older version never overwrites a newer one.
-- **Backfill.** Existing rows go through the same outbox in pages, so large tables don't hit Edge Function time limits.
+- **Backfill.** Each page locks its source rows for reading while it queues the documents. Concurrent edits or deletes may briefly wait for that page. Use a smaller `pageSize` with `kit.backfill()` on busy tables.
 
 Writes never fail because of the sync. If dispatching fails, the change stays in the outbox and the cron job picks it up.
 
