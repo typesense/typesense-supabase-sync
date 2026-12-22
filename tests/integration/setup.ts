@@ -6,20 +6,28 @@ import { ManagementClient } from '../../src/management/client.ts';
 import { personalAccessToken } from '../../src/management/tokens.ts';
 import type { SqlExecutor } from '../../src/sql.ts';
 
-// Services from compose.yml
-export const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://postgres:postgres@localhost:54329/postgres';
+// Never inherit application database URLs or credentials in a destructive test suite.
+function testPort(value: string | undefined, fallback: number): number {
+  const port = Number(value ?? fallback);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid test port');
+  return port;
+}
+
 export const TYPESENSE = {
-  url: process.env.TYPESENSE_URL ?? 'http://localhost:8108',
-  apiKey: process.env.TYPESENSE_API_KEY ?? 'xyz',
+  url: `http://127.0.0.1:${testPort(process.env.SYNC_TEST_TYPESENSE_PORT, 8108)}`,
+  apiKey: process.env.SYNC_TEST_TYPESENSE_API_KEY ?? 'xyz',
 };
-/** How the database container reaches services on the host. */
-export const HOST_FROM_DATABASE = process.env.HOST_FROM_DATABASE ?? 'host.docker.internal';
-/** How the Edge Function reaches Typesense. */
-export const TYPESENSE_FROM_FUNCTION = process.env.TYPESENSE_FROM_FUNCTION ?? TYPESENSE.url;
 
 export function connect() {
-  const db = postgres(DATABASE_URL, { max: 1, onnotice: () => {} });
+  const db = postgres({
+    host: '127.0.0.1',
+    port: testPort(process.env.SYNC_TEST_POSTGRES_PORT, 54329),
+    database: 'postgres',
+    username: 'postgres',
+    password: 'postgres',
+    max: 1,
+    onnotice: () => {},
+  });
   const sql: SqlExecutor = async <T>(query: string) => {
     const result = (await db.unsafe(query).simple()) as unknown as unknown[];
     // Multiple statements return one result per statement, keep the last like the Management API.
@@ -59,9 +67,10 @@ export async function startEdgeFunction(secret: string): Promise<{ url: string; 
   const entry = fileURLToPath(new URL('../../src/edge-function/index.ts', import.meta.url));
   const child = spawn('deno', ['run', '--allow-net', '--allow-env', entry], {
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
       DENO_SERVE_ADDRESS: `tcp:0.0.0.0:${port}`,
-      TYPESENSE_URL: TYPESENSE_FROM_FUNCTION,
+      TYPESENSE_URL: TYPESENSE.url,
       TYPESENSE_API_KEY: TYPESENSE.apiKey,
       TYPESENSE_SYNC_SECRET: secret,
     },
@@ -79,11 +88,14 @@ export async function startEdgeFunction(secret: string): Promise<{ url: string; 
       () => false,
     );
     if (ready) break;
-    if (Date.now() > deadline) throw new Error('Edge Function did not start');
+    if (Date.now() > deadline) {
+      child.kill();
+      throw new Error('Edge Function did not start');
+    }
     await sleep(200);
   }
   return {
-    url: `http://${HOST_FROM_DATABASE}:${port}`,
+    url: `http://host.docker.internal:${port}`,
     stop: () => child.kill(),
   };
 }

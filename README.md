@@ -152,12 +152,14 @@ await kit.install({
 
 ```bash
 bun install
-docker compose up -d       # Supabase Postgres (pg_net, pg_cron, Vault) and Typesense
+docker compose --env-file /dev/null up -d --wait   # Disposable Postgres and Typesense
 bun run test               # unit tests
 bun run test:integration   # Postgres → pg_net → Edge Function (Deno) → Typesense
 bun run typecheck          # tsc + deno check
 bun run lint
 ```
+
+Integration tests only connect to loopback services. They require the test marker from `compose.yml` and an unused sync schema. They ignore application URLs and credentials. Use `SYNC_TEST_POSTGRES_PORT`, `SYNC_TEST_TYPESENSE_PORT` and `SYNC_TEST_TYPESENSE_API_KEY` to override the defaults for both Compose and the tests. When using the default test key, leave `TYPESENSE_API_KEY` unset in the shell.
 
 Database changes ship as new files in `src/migrations`. Never edit a released migration. `upgrade` applies pending migrations in order.
 

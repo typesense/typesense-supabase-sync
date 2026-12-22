@@ -2,17 +2,17 @@ services:
   postgres:
     image: supabase/postgres:17.6.1.178
     ports:
-      - "54329:5432"
+      - "127.0.0.1:${SYNC_TEST_POSTGRES_PORT:-54329}:5432"
     environment:
       POSTGRES_PASSWORD: postgres
-    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c cron.database_name=postgres
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c cron.database_name=postgres -c typesense_sync.test_instance=on
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
   typesense:
     image: typesense/typesense:30.2
     ports:
-      - "8108:8108"
-    command: "--data-dir /data --api-key=${TYPESENSE_API_KEY:-xyz} --enable-cors"
+      - "127.0.0.1:${SYNC_TEST_TYPESENSE_PORT:-8108}:8108"
+    command: "--data-dir /data --api-key=${SYNC_TEST_TYPESENSE_API_KEY:-${TYPESENSE_API_KEY:-xyz}} --enable-cors"
     tmpfs:
       - /data
