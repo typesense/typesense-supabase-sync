@@ -132,6 +132,7 @@ await kit.install({
 - Tokens are refreshed before they expire, and once more after a `401`. When that fails, `AuthorizationRevokedError` is thrown, which means the user revoked access.
 - `REQUIRED_OAUTH_SCOPES` lists the scopes to configure on the OAuth app.
 - With `target: { type: 'endpoint' }`, the database delivers to a URL you host instead of the bundled Edge Function. That endpoint has to speak the same protocol, so `createHandler` from this package can serve it as-is.
+- A successful endpoint response must be HTTP 2xx with JSON such as `{"processed":1,"failed":[{"id":42,"error":"invalid field"}]}`. Count only successful events in `processed`. Each failure must include its unique outbox event ID and error message. An incomplete or invalid response retries the whole batch.
 - Edge Function sources and SQL migrations are bundled as strings, so installs need no filesystem access.
 
 ## Security

@@ -193,6 +193,44 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect(Number(row?.count)).toBe(0);
   });
 
+  it('requires a complete acknowledgment and only retries confirmed failures', async () => {
+    const failure = { id: -2, error: 'invalid field' };
+    const invalid = [
+      null,
+      '',
+      'OK',
+      '{}',
+      '{"processed":2}',
+      '{"failed":[]}',
+      '{"processed":2,"failed":null}',
+      JSON.stringify({ processed: 1, failed: [] }),
+      JSON.stringify({ processed: 0, failed: [failure, failure] }),
+      JSON.stringify({ processed: 1, failed: [{ ...failure, id: 999 }] }),
+      JSON.stringify({ processed: 1, failed: [{ ...failure, id: 'invalid' }] }),
+    ];
+    const partial = JSON.stringify({ processed: 1, failed: [failure] });
+    for (const content of [...invalid, partial]) {
+      await db.begin(async (tx) => {
+        await tx`insert into typesense_sync.outbox
+          (id, collection, document_id, op, status, request_id) overriding system value
+          values (-1, ${COLLECTION}, 'one', 'delete', 'in_flight', -1),
+                 (-2, ${COLLECTION}, 'two', 'delete', 'in_flight', -1)`;
+        await tx`insert into net._http_response(id, status_code, content) values (-1, 200, ${content})`;
+        await tx`select typesense_sync.collect()`;
+        const pending = await tx`select document_id, last_error from typesense_sync.outbox
+          where status = 'pending' order by document_id`;
+        if (content === partial) {
+          expect([...pending]).toEqual([{ document_id: 'two', last_error: 'invalid field' }]);
+        } else {
+          expect(pending.map((r) => r.document_id)).toEqual(['one', 'two']);
+          expect(pending[0]?.last_error).toContain('invalid acknowledgment');
+        }
+        await tx`delete from typesense_sync.outbox where id < 0`;
+        await tx`delete from net._http_response where id = -1`;
+      });
+    }
+  });
+
   it('retries failed deliveries', async () => {
     await kit.typesense.deleteCollection(COLLECTION);
     await sql(`update public.${TABLE} set price = 31 where title = 'Kettle'`);

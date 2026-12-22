@@ -239,8 +239,41 @@ as $$
   where o.id = any (p_ids) and o.status = 'in_flight';
 $$;
 
+-- A valid receipt accounts for every submitted event exactly once. Return null
+-- for an invalid response, including an empty body or a non-JSON success page.
+create function typesense_sync.ack_failures(p_content text, p_ids bigint[])
+returns jsonb
+language plpgsql immutable strict
+set search_path = ''
+as $$
+declare
+  v_reply jsonb;
+  v_failed jsonb;
+  v_count int;
+begin
+  v_reply := p_content::jsonb;
+  v_failed := v_reply -> 'failed';
+  if jsonb_typeof(v_failed) is distinct from 'array' then
+    return null;
+  end if;
+
+  select count(distinct e ->> 'id') into v_count
+  from jsonb_array_elements(v_failed) e
+  where jsonb_typeof(e -> 'id') = 'number'
+    and e ->> 'id' = any(p_ids::text[])
+    and jsonb_typeof(e -> 'error') = 'string';
+
+  if v_count <> jsonb_array_length(v_failed)
+     or v_reply -> 'processed' is distinct from to_jsonb(cardinality(p_ids) - v_count) then
+    return null;
+  end if;
+  return v_failed;
+exception when data_exception then
+  return null;
+end;
+$$;
+
 -- Applies pg_net responses: acknowledged rows are deleted, failures are retried.
--- The endpoint answers 2xx with {"failed": [{"id": <outbox id>, "error": "..."}]}.
 create function typesense_sync.collect()
 returns int
 language plpgsql
@@ -264,17 +297,16 @@ begin
     from typesense_sync.outbox o
     where o.request_id = r.id and o.status = 'in_flight';
 
-    if r.status_code between 200 and 299 then
-      begin
-        v_failed := coalesce(r.content::jsonb -> 'failed', '[]'::jsonb);
-      exception when others then
-        v_failed := '[]'::jsonb;
-      end;
+    if r.status_code between 200 and 299 and not coalesce(r.timed_out, false) and r.error_msg is null then
+      v_failed := typesense_sync.ack_failures(r.content, v_ids);
+      if v_failed is null then
+        perform typesense_sync.reschedule(v_ids, 'invalid acknowledgment from endpoint');
+        continue;
+      end if;
 
       for f in
-        select (e ->> 'id')::bigint as id, coalesce(e ->> 'error', 'unknown error') as error
+        select (e ->> 'id')::bigint as id, e ->> 'error' as error
         from jsonb_array_elements(v_failed) e
-        where (e ->> 'id')::bigint = any (v_ids)
       loop
         perform typesense_sync.reschedule(array[f.id], f.error);
       end loop;

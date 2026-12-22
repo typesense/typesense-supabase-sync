@@ -119,4 +119,31 @@ describe('edge function handler', () => {
     );
     expect(res.status).toBe(400);
   });
+
+  it('rejects invalid upserts and duplicate event ids before writing any documents', async () => {
+    const { fetchFn, requests } = fakeTypesense();
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: fetchFn,
+    });
+    const event: SyncEvent = {
+      id: 1,
+      collection: 'products',
+      op: 'upsert',
+      document_id: '1',
+      document: { id: '1' },
+    };
+    for (const invalid of [
+      { document: null },
+      { document: {} },
+      { document: { id: '2' } },
+      { id: 1 },
+    ]) {
+      const res = await handle(post([event, { ...event, id: 2, ...invalid }]));
+      expect(res.status).toBe(400);
+    }
+    expect(requests).toHaveLength(0);
+  });
 });

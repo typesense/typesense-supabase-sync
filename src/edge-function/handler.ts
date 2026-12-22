@@ -76,7 +76,7 @@ async function apply(
   }
   if (!types) return failAll(events, `collection "${collection}" does not exist`);
 
-  const upserts = events.filter((event) => event.op === 'upsert' && event.document);
+  const upserts = events.filter((event) => event.op === 'upsert');
   const deletes = events.filter((event) => event.op === 'delete');
   const failed: FailedEvent[] = [];
 
@@ -146,15 +146,19 @@ class SchemaCache {
 function parseEvents(body: unknown): SyncEvent[] {
   const events = (body as { events?: unknown })?.events;
   if (!Array.isArray(events)) throw new Error('expected {"events": [...]}');
+  const ids = new Set<number>();
   for (const event of events) {
     if (
-      typeof event?.id !== 'number' ||
+      !Number.isSafeInteger(event?.id) ||
+      ids.has(event.id) ||
       typeof event.collection !== 'string' ||
       typeof event.document_id !== 'string' ||
-      (event.op !== 'upsert' && event.op !== 'delete')
+      (event.op !== 'upsert' && event.op !== 'delete') ||
+      (event.op === 'upsert' && event.document?.id !== event.document_id)
     ) {
-      throw new Error(`malformed event ${JSON.stringify(event)?.slice(0, 200)}`);
+      throw new Error('malformed or duplicate event');
     }
+    ids.add(event.id);
   }
   return events as SyncEvent[];
 }
