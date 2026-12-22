@@ -185,7 +185,7 @@ export class SyncKit {
     }
 
     await this.#sql(
-      `select typesense_sync.validate_table(${literal(table)}::regclass, ${literal(idColumn)})`,
+      `select typesense_sync.validate_table(${literal(table)}::regclass, ${literal(idColumn)}, ${literal(collection)})`,
     );
     const inferred = inferCollectionSchema(collection, columns, {
       idColumn,

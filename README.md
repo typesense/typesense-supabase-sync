@@ -59,6 +59,8 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 
 ## Schema mapping
 
+Use one collection per source table. For tables with the same name in different schemas, use `add --collection` to give each a distinct collection. Remove an existing mapping before changing its collection or document ID.
+
 When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one. The column must be `NOT NULL` and have an immediate, non-partial unique index on that column alone. If you select another column as the identifier, the original `id` field is omitted.
 
 | Postgres                                           | Typesense                        |

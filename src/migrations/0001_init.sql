@@ -19,7 +19,7 @@ create table typesense_sync.settings (
 
 create table typesense_sync.tables (
   source regclass primary key,
-  collection text not null,
+  collection text not null unique,
   id_column text not null,
   columns text[],
   created_at timestamptz not null default now()
@@ -414,7 +414,7 @@ begin
 end;
 $$;
 
-create function typesense_sync.validate_table(p_table regclass, p_id_column text)
+create function typesense_sync.validate_table(p_table regclass, p_id_column text, p_collection text)
 returns void
 language plpgsql stable
 security definer
@@ -431,6 +431,15 @@ begin
       and i.indnkeyatts = 1 and i.indpred is null and i.indexprs is null
   ) then
     raise exception 'Document id "%" on % must be NOT NULL with an immediate, non-partial, single-column UNIQUE index', p_id_column, p_table;
+  end if;
+  if exists (select 1 from typesense_sync.tables where collection = p_collection and source <> p_table) then
+    raise exception 'Collection "%" is already synced from another table', p_collection;
+  end if;
+  if exists (
+    select 1 from typesense_sync.tables
+    where source = p_table and (collection <> p_collection or id_column <> p_id_column)
+  ) then
+    raise exception 'Remove the sync for % before changing its collection or document id', p_table;
   end if;
 end;
 $$;
@@ -449,12 +458,11 @@ as $$
 begin
   -- Recheck the preflight under the same lock required by CREATE TRIGGER.
   execute format('lock table %s in share row exclusive mode', p_table);
-  perform typesense_sync.validate_table(p_table, p_id_column);
+  perform typesense_sync.validate_table(p_table, p_id_column, p_collection);
 
   insert into typesense_sync.tables (source, collection, id_column, columns)
   values (p_table, p_collection, p_id_column, p_columns)
-  on conflict (source) do update
-  set collection = excluded.collection, id_column = excluded.id_column, columns = excluded.columns;
+  on conflict (source) do update set columns = excluded.columns;
 
   execute format('drop trigger if exists typesense_sync_capture on %s', p_table);
   execute format('drop trigger if exists typesense_sync_kick on %s', p_table);

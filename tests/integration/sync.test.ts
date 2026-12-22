@@ -146,6 +146,23 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('reserves each collection for one source and rejects accidental remapping', async () => {
+    const other = `${TABLE}_other`;
+    await sql(`create table public.${other} (id int primary key, title text)`);
+    try {
+      await expect(kit.addTable({ table: other, collection: COLLECTION })).rejects.toThrow(
+        'another table',
+      );
+      await expect(kit.addTable({ table: TABLE, collection: other })).rejects.toThrow(
+        'Remove the sync',
+      );
+      expect(await kit.typesense.getCollection(other)).toBeNull();
+      expect((await kit.status()).tables).toHaveLength(1);
+    } finally {
+      await sql(`drop table public.${other}`);
+    }
+  });
+
   it.each([-2, 1000])(
     'backfills across concurrent deletes and edits moving id -2 to %i',
     async (id) => {
