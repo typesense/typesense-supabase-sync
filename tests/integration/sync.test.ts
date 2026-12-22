@@ -311,6 +311,34 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('never revives an exhausted older write after a newer one succeeds', async () => {
+    await db.begin(async (tx) => {
+      const [old] = await tx`insert into typesense_sync.outbox
+        (collection, document_id, op, document, status, attempts)
+        values (${COLLECTION}, '1', 'delete', null, 'in_flight', 20) returning id`;
+      await tx`update public.${tx(TABLE)} set price = 32 where id = 1`;
+      await tx`select typesense_sync.reschedule(array[${old?.id}::bigint], 'timed out')`;
+    });
+    await drain();
+    expect(await kit.retryFailed()).toBe(0);
+    await drain();
+    expect((await documents()).find((d) => d.id === '1')?.price).toBe(32);
+  });
+
+  it('retries only the newest failed version of a document', async () => {
+    await db.begin(async (tx) => {
+      await tx`insert into typesense_sync.outbox (collection, document_id, op, status)
+        values (${COLLECTION}, 'absent', 'delete', 'failed'),
+               (${COLLECTION}, 'absent', 'delete', 'failed')`;
+      const [result] = await tx`select typesense_sync.retry_failed() as retried`;
+      expect(result?.retried).toBe(1);
+      const versions = await tx`select status from typesense_sync.outbox order by id`;
+      expect(versions.map((v) => v.status)).toEqual(['failed', 'pending']);
+    });
+    await drain();
+    expect(await kit.retryFailed()).toBe(0);
+  });
+
   it('retries failed deliveries', async () => {
     await kit.typesense.deleteCollection(COLLECTION);
     await sql(`update public.${TABLE} set price = 31 where title = 'Kettle'`);

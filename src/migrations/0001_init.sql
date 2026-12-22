@@ -207,6 +207,15 @@ begin
 
     exit when v_ids is null;
 
+    -- A failed predecessor can survive a backfill or finish its final attempt
+    -- while a newer write is being captured. Retire it before sending the newer
+    -- version so a later manual retry cannot reverse that write.
+    delete from typesense_sync.outbox older
+    using typesense_sync.outbox newer
+    where newer.id = any (v_ids)
+      and older.collection = newer.collection and older.document_id = newer.document_id
+      and older.id < newer.id and older.status = 'failed';
+
     select jsonb_build_object(
       'events',
       jsonb_agg(
@@ -256,6 +265,14 @@ language sql
 security definer
 set search_path = ''
 as $$
+  -- A newer full upsert or delete supersedes this failed attempt.
+  delete from typesense_sync.outbox o
+  where o.id = any (p_ids) and o.status = 'in_flight'
+    and exists (
+      select 1 from typesense_sync.outbox n
+      where n.collection = o.collection and n.document_id = o.document_id and n.id > o.id
+    );
+
   update typesense_sync.outbox o
   set status = case when o.attempts >= s.max_attempts then 'failed' else 'pending' end,
       next_attempt_at = now() + typesense_sync.backoff(o.attempts),
@@ -615,9 +632,13 @@ security definer
 set search_path = ''
 as $$
   with retried as (
-    update typesense_sync.outbox
+    update typesense_sync.outbox o
     set status = 'pending', attempts = 0, next_attempt_at = now()
-    where status = 'failed'
+    where o.status = 'failed'
+      and not exists (
+        select 1 from typesense_sync.outbox n
+        where n.collection = o.collection and n.document_id = o.document_id and n.id > o.id
+      )
     returning 1
   )
   select count(*)::int from retried
