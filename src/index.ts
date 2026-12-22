@@ -17,6 +17,7 @@ export type {
   ProgressEvent,
   SyncKitOptions,
   SyncStatus,
+  TablePreview,
   TableStatus,
 } from './kit.ts';
 export { SECRET_NAMES, SyncKit } from './kit.ts';

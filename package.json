@@ -26,6 +26,7 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "rstest tests/unit",
+    "test:cli": "rstest tests/cli",
     "test:integration": "rstest tests/integration"
   },
   "keywords": [

@@ -62,12 +62,15 @@ export interface AddTableOptions {
   backfill?: boolean;
 }
 
-export interface AddTableResult {
+export interface TablePreview {
   table: string;
   collection: string;
   idColumn: string;
   columns: string[];
   skippedColumns: string[];
+}
+
+export interface AddTableResult extends TablePreview {
   collectionCreated: boolean;
   backfilled: number;
 }
@@ -226,8 +229,10 @@ export class SyncKit {
     return { endpoint, migrations: applied };
   }
 
-  /** Creates the collection if needed, attaches triggers and optionally backfills. */
-  async addTable(options: AddTableOptions): Promise<AddTableResult> {
+  /** Read-only, also available before installation. */
+  async previewTable(
+    options: AddTableOptions,
+  ): Promise<TablePreview & { schema: CollectionSchema }> {
     const table = qualifiedTable(options.table);
     const collection = options.collection ?? tableName(options.table);
 
@@ -239,19 +244,32 @@ export class SyncKit {
       throw new Error(`${options.table} has no single-column primary key, pass idColumn`);
     }
 
-    await this.#sql(
-      `select typesense_sync.validate_table(${literal(table)}::regclass, ${literal(idColumn)}, ${literal(collection)})`,
-    );
     const inferred = inferCollectionSchema(collection, columns, {
       idColumn,
       include: options.columns,
     });
 
+    return {
+      table,
+      collection,
+      idColumn,
+      columns: inferred.columns,
+      skippedColumns: inferred.skipped,
+      schema: options.schema ?? inferred.schema,
+    };
+  }
+
+  /** Creates the collection if needed, attaches triggers and optionally backfills. */
+  async addTable(options: AddTableOptions): Promise<AddTableResult> {
+    const { schema, ...preview } = await this.previewTable(options);
+    const { table, collection, idColumn, columns } = preview;
+    await this.#sql(
+      `select typesense_sync.validate_table(${literal(table)}::regclass, ${literal(idColumn)}, ${literal(collection)})`,
+    );
     let collectionCreated = false;
     const installation = await this.#requireInstallation();
     if (!(await this.typesense.getCollection(collection))) {
       this.#progress({ step: 'collection', message: `Creating collection "${collection}"` });
-      const schema = options.schema ?? inferred.schema;
       await this.typesense.createCollection({
         ...schema,
         name: collection,
@@ -262,20 +280,12 @@ export class SyncKit {
 
     this.#progress({ step: 'triggers', message: `Attaching triggers to ${options.table}` });
     await this.#sql(
-      `select typesense_sync.add_table(${literal(table)}::regclass, ${literal(collection)}, ${literal(idColumn)}, ${textArray(inferred.columns)})`,
+      `select typesense_sync.add_table(${literal(table)}::regclass, ${literal(collection)}, ${literal(idColumn)}, ${textArray(columns)})`,
     );
 
     const backfilled = options.backfill === false ? 0 : await this.backfill(options.table);
 
-    return {
-      table,
-      collection,
-      idColumn,
-      columns: inferred.columns,
-      skippedColumns: inferred.skipped,
-      collectionCreated,
-      backfilled,
-    };
+    return { ...preview, collectionCreated, backfilled };
   }
 
   /** Enqueues every existing row of a synced table. Delivery happens in the background. */

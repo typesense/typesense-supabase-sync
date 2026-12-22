@@ -6,15 +6,22 @@ Keep [Typesense](https://typesense.org) collections in sync with [Supabase](http
 npx typesense-supabase-sync init
 ```
 
-`init` asks for a Supabase access token, a project, your Typesense URL and admin key, and the tables to sync. It then:
+**Supabase Row Level Security does not apply in Typesense.** The default sync includes all rows and all supported columns. For private or multi-tenant data, restrict the columns and generate [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) on your server with enforced filters. Keep the parent key private.
+
+`init` asks for a Supabase access token, a project, your Typesense URL and admin key, and the tables to sync. It previews the fields before making changes. After confirmation it performs the following steps.
 
 1. Installs a `typesense_sync` schema with triggers, an outbox table and a `pg_cron` job.
 2. Deploys the `typesense-sync` Edge Function and stores the Typesense credentials as function secrets.
 3. Creates a Typesense collection per table, with a schema inferred from the table's columns.
 4. Backfills existing rows.
-5. Prints a search-only API key for your frontend.
 
-Nothing is installed on Typesense's side, and the integration runs entirely in your Supabase project.
+To sync a subset of columns, pass `--columns`. The identifier is always included. Use `add` separately when you need different columns per table.
+
+```bash
+npx typesense-supabase-sync init --tables public.products --columns title,description,price
+```
+
+Creating a search key is a separate action. Run `npx typesense-supabase-sync search-key products` to grant search access to every record in the collection. Only distribute this key directly to browsers when all indexed data is public.
 
 ## How it works
 
@@ -48,7 +55,7 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 
 | Command                                                                    | Description                                         |
 | -------------------------------------------------------------------------- | --------------------------------------------------- |
-| `init [--tables a,b]`                                                      | Install into a project and optionally sync tables   |
+| `init [--tables a,b] [--columns x,y]`                                      | Install into a project and optionally sync tables   |
 | `add <table> [--collection] [--id-column] [--columns a,b] [--no-backfill]` | Sync a table                                        |
 | `remove <table> [--drop-collection]`                                       | Stop syncing a table                                |
 | `backfill <table> [--wait]`                                                | Re-index rows. `--wait` exits nonzero on failures   |
@@ -164,6 +171,7 @@ await kit.install({
 bun install
 docker compose --env-file /dev/null up -d --wait   # Disposable Postgres and Typesense
 bun run test               # unit tests
+bun run build && bun run test:cli  # exercise the packaged CLI
 bun run test:integration   # Postgres → pg_net → Edge Function (Deno) → Typesense
 bun run typecheck          # tsc + deno check
 bun run lint

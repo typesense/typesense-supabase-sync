@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as p from '@clack/prompts';
 import { defineCommand, runCommand, runMain } from 'citty';
-import type { AddTableResult, SyncKit, SyncStatus } from '../kit.ts';
+import type { AddTableOptions, SyncKit, SyncStatus } from '../kit.ts';
 import { VERSION } from '../version.ts';
 import { connectionArgs, createKit, splitList, task, unwrap } from './context.ts';
 
@@ -14,27 +14,62 @@ const tableArgs = {
   },
 } as const;
 
-async function addTable(
+const accessWarning =
+  'Supabase RLS does not apply in Typesense. A search key can read every row and field in its collections. Use server-generated scoped keys for private or multi-tenant data.';
+
+async function reviewTables(
   kit: SyncKit,
-  table: string,
-  args: { collection?: string; 'id-column'?: string; columns?: string; backfill?: boolean },
-): Promise<AddTableResult> {
-  const result = await task(
-    `Syncing ${table}`,
-    () =>
-      kit.addTable({
-        table,
-        collection: args.collection,
-        idColumn: args['id-column'],
-        columns: splitList(args.columns),
-        backfill: args.backfill,
-      }),
-    (r) => `Syncing ${table} → ${r.collection} (${r.backfilled} rows queued for backfill)`,
-  );
-  if (result.skippedColumns.length > 0) {
-    p.log.warn(`Skipped columns without a Typesense type: ${result.skippedColumns.join(', ')}`);
+  tables: string[],
+  args: {
+    collection?: string;
+    'id-column'?: string;
+    columns?: string;
+    backfill?: boolean;
+    yes?: boolean;
+  },
+): Promise<AddTableOptions[] | null> {
+  const columns = splitList(args.columns);
+  if (args.columns !== undefined && !columns) throw new Error('Specify at least one column');
+  if (!tables.length) return [];
+  p.log.warn(accessWarning);
+  const plans: AddTableOptions[] = [];
+  const destinations = new Set<string>();
+  for (const table of tables) {
+    const preview = await kit.previewTable({
+      table,
+      collection: args.collection,
+      idColumn: args['id-column'],
+      columns,
+    });
+    const { collection, idColumn, skippedColumns } = preview;
+    if (destinations.has(collection))
+      throw new Error(`Duplicate collection "${collection}". Use add --collection for each table.`);
+    destinations.add(collection);
+    const fields = [`${idColumn} → id`, ...preview.columns];
+    p.log.info(`${table} → ${collection}\n${fields.join(', ')}`);
+    if (skippedColumns.length)
+      p.log.warn(`Skipped unsupported columns · ${skippedColumns.join(', ')}`);
+    // Pin the reviewed list even if another column is added during installation.
+    plans.push({ table, collection, idColumn, columns: preview.columns, backfill: args.backfill });
   }
-  return result;
+  if (!args.yes && p.isTTY(process.stdout) && !p.isCI()) {
+    const ok = unwrap(
+      await p.confirm({ message: 'Copy these columns to Typesense?', initialValue: false }),
+    );
+    if (!ok) {
+      p.cancel('Cancelled before making changes');
+      return null;
+    }
+  }
+  return plans;
+}
+
+async function addTable(kit: SyncKit, options: AddTableOptions) {
+  await task(
+    `Syncing ${options.table}`,
+    () => kit.addTable(options),
+    (r) => `Syncing ${options.table} → ${r.collection} (${r.backfilled} rows queued for backfill)`,
+  );
 }
 
 function printStatus(status: SyncStatus) {
@@ -69,6 +104,7 @@ const init = defineCommand({
   meta: { name: 'init', description: 'Install the sync into a Supabase project and add tables' },
   args: {
     ...connectionArgs,
+    columns: tableArgs.columns,
     tables: { type: 'string', description: 'Comma-separated tables to sync, e.g. public.products' },
     schedule: {
       type: 'string',
@@ -84,16 +120,6 @@ const init = defineCommand({
     p.intro(`typesense-supabase-sync ${VERSION}`);
     const kit = await createKit(args);
 
-    await task(
-      'Installing',
-      () =>
-        kit.install({
-          schedule: args.schedule,
-          target: { type: 'edge-function', functionsUrl: args['functions-url'] },
-        }),
-      (r) => `Installed, delivering to ${r.endpoint}`,
-    );
-
     let tables = splitList(args.tables);
     if (!tables && !args.yes && p.isTTY(process.stdout)) {
       const answer = unwrap(
@@ -105,18 +131,20 @@ const init = defineCommand({
       tables = splitList(answer);
     }
 
-    const collections: string[] = [];
-    for (const table of tables ?? []) {
-      collections.push((await addTable(kit, table, {})).collection);
-    }
+    const plans = await reviewTables(kit, tables ?? [], args);
+    if (!plans) return;
 
-    if (collections.length > 0) {
-      const key = await kit.createSearchKey(collections);
-      p.note(
-        `${key.value}\n\nSearch-only for: ${collections.join(', ')}. Safe to use in the browser.`,
-        'Search API key',
-      );
-    }
+    await task(
+      'Installing',
+      () =>
+        kit.install({
+          schedule: args.schedule,
+          target: { type: 'edge-function', functionsUrl: args['functions-url'] },
+        }),
+      (r) => `Installed, delivering to ${r.endpoint}`,
+    );
+
+    for (const plan of plans) await addTable(kit, plan);
     p.outro('Done. Check progress with `typesense-supabase-sync status`.');
   },
 });
@@ -167,7 +195,8 @@ const add = defineCommand({
   },
   async run({ args }) {
     const kit = await createKit(args);
-    await addTable(kit, args.table, args);
+    const plans = await reviewTables(kit, [args.table], args);
+    if (plans?.[0]) await addTable(kit, plans[0]);
   },
 });
 
@@ -241,6 +270,7 @@ const searchKey = defineCommand({
   },
   async run({ args }) {
     const kit = await createKit(args);
+    console.error(accessWarning);
     const key = await kit.createSearchKey(splitList(args.collections) ?? []);
     console.log(key.value);
   },
