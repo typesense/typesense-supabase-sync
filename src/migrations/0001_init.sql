@@ -476,7 +476,8 @@ begin
       )
       select
         (select count(*)::int from inserted),
-        (select key::text from page order by key desc limit 1)
+        -- page.key, not key: an unqualified name would sort by the text output column
+        (select page.key::text from page order by page.key desc limit 1)
     $q$,
     t.id_column,
     t.columns,

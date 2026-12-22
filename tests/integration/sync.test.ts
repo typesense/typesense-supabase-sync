@@ -52,10 +52,12 @@ beforeAll(async () => {
       created_at timestamptz not null default now(),
       search tsvector
     );
-    insert into public.products (title, price, tags, published_at) values
-      ('Kettle', 30, '{kitchen}', '2024-01-02 03:04:05'),
-      ('Lamp', 20, '{home,light}', null),
-      ('Mug', 10, null, null);
+    -- ids cross a digit boundary so backfill paging must compare them as numbers, not text
+    insert into public.products (id, title, price, tags, published_at) values
+      (1, 'Kettle', 30, '{kitchen}', '2024-01-02 03:04:05'),
+      (2, 'Lamp', 20, '{home,light}', null),
+      (10, 'Mug', 10, null, null);
+    select setval(pg_get_serial_sequence('public.products', 'id'), 10);
   `);
 });
 
