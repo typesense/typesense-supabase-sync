@@ -69,8 +69,10 @@ const SCALAR_TYPES: Record<string, string> = {
   timestamp: 'int64',
   timestamptz: 'int64',
   uuid: 'string',
-  json: 'object',
-  jsonb: 'object',
+  // A single JSON column can mix objects, arrays and primitives. Only an
+  // explicitly provided schema can promise a stable nested object shape.
+  json: 'string',
+  jsonb: 'string',
 };
 
 /** Maps a Postgres column to a Typesense field type, or undefined if unsupported. */
@@ -125,10 +127,10 @@ export function inferCollectionSchema(
       continue;
     }
     synced.push(column.name);
-    fields.push({ name: column.name, type, optional: !column.notNull });
+    // A NOT NULL column can still contain a JSON null, omitted during delivery.
+    const optional = !column.notNull || column.type === 'json' || column.type === 'jsonb';
+    fields.push({ name: column.name, type, optional });
   }
 
-  const schema: CollectionSchema = { name: collection, fields };
-  if (fields.some((field) => field.type.startsWith('object'))) schema.enable_nested_fields = true;
-  return { schema, columns: synced, skipped };
+  return { schema: { name: collection, fields }, columns: synced, skipped };
 }

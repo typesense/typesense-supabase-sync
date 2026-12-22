@@ -229,6 +229,25 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('indexes mixed JSON shapes', async () => {
+    const table = `${TABLE}_mixed`;
+    await sql(`create table ${table}(id int primary key, title text not null, payload jsonb not null);
+      insert into ${table} values (1,'one','["a","b"]'), (2,'two','"text"'), (3,'three','{"n":4}')`);
+    try {
+      await kit.addTable({ table });
+      await drain();
+      expect((await exported(table)).map((r) => r.payload).sort()).toEqual(
+        ['["a","b"]', 'text', '{"n":4}'].sort(),
+      );
+      await sql(`insert into ${table} values (4,'four','null')`);
+      await drain();
+      expect((await exported(table)).find((r) => r.id === '4')).toEqual({ id: '4', title: 'four' });
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table ${table}`);
+    }
+  });
+
   it('checks document ID constraints before any collection or trigger is created', async () => {
     const table = `${TABLE}_ids`;
     await sql(`create table public.${table} (

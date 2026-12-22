@@ -81,12 +81,14 @@ When the collection doesn't exist, it is created from the table's columns. The s
 | `float4`, `float8`, `numeric`                      | `float`                          |
 | `bool`                                             | `bool`                           |
 | `date`, `timestamp`, `timestamptz`                 | `int64` (Unix seconds, sortable) |
-| `json`, `jsonb`                                    | `object` (nested fields enabled) |
+| `json`, `jsonb`                                    | `string`                         |
 | arrays of the above                                | `type[]`                         |
 
 Other types, such as `bytea`, `tsvector` and PostGIS types, are skipped. To control the schema yourself (facets, sorting, embeddings), create the collection before running `add`. Values are converted using the collection's field types, so `timestamptz` columns can target `int64` fields and numeric strings can target `float`.
 
-Nullable columns become optional fields, and `null` values are omitted from documents.
+JSON columns can contain different shapes in each row. With an inferred schema, the kit keeps strings as text, converts numbers and booleans to text and serializes arrays and objects as JSON strings. For nested search on consistently shaped objects, pre-create a collection with `enable_nested_fields: true` and an `object` or `object[]` field.
+
+Nullable columns and JSON columns become optional fields, and `null` values are omitted from documents. Timestamp identifiers use UTC for both backfills and live changes.
 
 The Edge Function preserves exact `bigint` values, including arrays. JavaScript search clients can round integers beyond the safe range when parsing JSON. Use a string field in a custom collection for identifiers that clients must read exactly.
 

@@ -34,14 +34,13 @@ describe('inferCollectionSchema', () => {
     });
     expect(schema).toEqual({
       name: 'products',
-      enable_nested_fields: true,
       fields: [
         { name: 'title', type: 'string', optional: false },
         { name: 'price', type: 'float', optional: true },
         { name: 'created_at', type: 'int64', optional: false },
         { name: 'tags', type: 'string[]', optional: true },
         { name: 'status', type: 'string', optional: true },
-        { name: 'meta', type: 'object', optional: true },
+        { name: 'meta', type: 'string', optional: true },
       ],
     });
     expect(synced).toEqual(['title', 'price', 'created_at', 'tags', 'status', 'meta']);
