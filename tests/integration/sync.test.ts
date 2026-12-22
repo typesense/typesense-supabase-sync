@@ -32,6 +32,17 @@ async function documents() {
   return body.hits.map((hit) => hit.document);
 }
 
+async function exported(collection: string): Promise<Record<string, unknown>[]> {
+  const response = await fetch(`${TYPESENSE.url}/collections/${collection}/documents/export`, {
+    headers: { 'x-typesense-api-key': TYPESENSE.apiKey },
+  });
+  expect(response.status).toBe(200);
+  return (await response.text())
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
 beforeAll(async () => {
   const [check] = await db`
     select current_setting('typesense_sync.test_instance', true) as marker,
@@ -171,6 +182,29 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     } finally {
       await kit.removeTable(table, { dropCollection: true });
       await sql(`drop table public.${table}`);
+    }
+  });
+
+  it('deletes only literal IDs, including wildcards, whitespace and URL dot segments', async () => {
+    const table = `${TABLE}_literal`;
+    const targets = ['*', ' x', 'x ', 'a,b', 'a`b', 'back\\', '.', '..', '42'];
+    const keep = ['x', 'a', 'b', 'other'];
+    await sql(`create table ${table}(id text primary key,title text)`);
+    try {
+      await kit.addTable({ table });
+      await db`insert into ${db(table)} select id,'text' from unnest(${[...targets, ...keep]}::text[]) as id`;
+      await drain();
+      const ids = async () => (await exported(table)).map((doc) => doc.id).sort();
+      expect(await ids()).toEqual([...targets, ...keep].sort());
+      await db`delete from ${db(table)} where id = any(${targets}::text[])`;
+      await drain();
+      expect(await ids()).toEqual([...keep].sort());
+      await db`select typesense_sync.enqueue(${table}, '*', 'delete', null)`;
+      await drain();
+      expect(await ids()).toEqual([...keep].sort());
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table ${table}`);
     }
   });
 

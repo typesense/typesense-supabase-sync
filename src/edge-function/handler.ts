@@ -28,6 +28,9 @@ export interface HandlerOptions {
 }
 
 const DELETE_CHUNK = 100;
+// Filters interpret wildcards, whitespace and escapes even inside backticks.
+// Dot segments must also use the filter because URL parsing normalizes them.
+const FILTER_SAFE_ID = /^[a-zA-Z0-9_.-]+$/;
 
 export function createHandler(options: HandlerOptions): (req: Request) => Promise<Response> {
   const schemas = new SchemaCache(options.schemaTtlMs ?? 60_000);
@@ -104,9 +107,11 @@ async function apply(
     if (failed.length > 0) schemas.invalidate(collection);
   }
 
-  // Backticks can't be escaped in filter values, delete those ids one by one.
-  const filterable = deletes.filter((event) => !event.document_id.includes('`'));
-  const individual = deletes.filter((event) => event.document_id.includes('`'));
+  const filterable: SyncEvent[] = [];
+  const individual: SyncEvent[] = [];
+  for (const event of deletes) {
+    (FILTER_SAFE_ID.test(event.document_id) ? filterable : individual).push(event);
+  }
 
   for (let i = 0; i < filterable.length; i += DELETE_CHUNK) {
     const chunk = filterable.slice(i, i + DELETE_CHUNK);
@@ -117,12 +122,16 @@ async function apply(
       failed.push(...failAll(chunk, error));
     }
   }
-  for (const event of individual) {
-    try {
-      await typesense.deleteDocument(collection, event.document_id);
-    } catch (error) {
-      failed.push({ id: event.id, error: message(error) });
-    }
+  for (let i = 0; i < individual.length; i += 8) {
+    await Promise.all(
+      individual.slice(i, i + 8).map(async (event) => {
+        try {
+          await typesense.deleteDocument(collection, event.document_id);
+        } catch (error) {
+          failed.push({ id: event.id, error: message(error) });
+        }
+      }),
+    );
   }
 
   return failed;

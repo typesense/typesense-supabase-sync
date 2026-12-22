@@ -106,6 +106,7 @@ export function createTypesenseClient(config: TypesenseConfig) {
     },
 
     async deleteDocument(collection: string, id: string): Promise<void> {
+      if (!id || id === '.' || id === '..') throw new Error('Invalid document path');
       await request('DELETE', `${collectionPath(collection)}/documents/${encodeURIComponent(id)}`, {
         allow404: true,
       });
