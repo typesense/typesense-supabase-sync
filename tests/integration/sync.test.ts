@@ -208,6 +208,21 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('projects before JSON conversion', async () => {
+    const table = `${TABLE}_zone`;
+    await sql(`create table ${table}(id timestamptz primary key, title text, ignored json);
+      insert into ${table} values ('2024-01-01 00:00:00+00','old','{"v":"a\\u0000b"}')`);
+    try {
+      await kit.addTable({ table, columns: ['title'] });
+      await drain();
+      const id = '2024-01-01T00:00:00+00:00';
+      expect(await exported(table)).toEqual([{ id, title: 'old' }]);
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table ${table}`);
+    }
+  });
+
   it('checks document ID constraints before any collection or trigger is created', async () => {
     const table = `${TABLE}_ids`;
     await sql(`create table public.${table} (

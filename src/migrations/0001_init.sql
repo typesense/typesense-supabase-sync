@@ -77,19 +77,27 @@ alter table typesense_sync.outbox enable row level security;
 
 -- Document shape -------------------------------------------------------------
 
-create function typesense_sync.build_document(p_row jsonb, p_id_column text, p_columns text[])
+-- Project before converting to jsonb. Even an excluded json column may contain
+-- values that jsonb cannot represent. Only quoted identifiers enter this query.
+create function typesense_sync.build_document(p_row anyelement, p_id_column text, p_columns text[])
 returns jsonb
-language sql immutable
+language plpgsql stable
 set search_path = ''
 as $$
-  select coalesce(
-    (
-      select jsonb_object_agg(key, value)
-      from jsonb_each(p_row)
-      where key <> p_id_column and (p_columns is null or key = any (p_columns))
-    ),
-    '{}'::jsonb
-  ) || jsonb_build_object('id', p_row ->> p_id_column)
+declare
+  v_fields text;
+  v_doc jsonb;
+begin
+  if p_columns is null then
+    v_doc := to_jsonb(p_row);
+  else
+    select string_agg(format('($1).%I', col), ', ') into v_fields
+    from unnest(array_append(p_columns, p_id_column)) col;
+    execute format('select to_jsonb(projected.*) from (select %s) projected', v_fields)
+      into v_doc using p_row;
+  end if;
+  return (v_doc - p_id_column) || jsonb_build_object('id', v_doc ->> p_id_column);
+end;
 $$;
 
 -- Capture --------------------------------------------------------------------
@@ -125,10 +133,10 @@ declare
   v_new jsonb;
 begin
   if tg_op <> 'INSERT' then
-    v_old := typesense_sync.build_document(to_jsonb(old), v_id_column, v_columns);
+    v_old := typesense_sync.build_document(old, v_id_column, v_columns);
   end if;
   if tg_op <> 'DELETE' then
-    v_new := typesense_sync.build_document(to_jsonb(new), v_id_column, v_columns);
+    v_new := typesense_sync.build_document(new, v_id_column, v_columns);
   end if;
 
   if v_old is not null and (v_new is null or v_old ->> 'id' is distinct from v_new ->> 'id') then
@@ -600,7 +608,7 @@ begin
         limit %5$s
       ),
       locked as (
-        select typesense_sync.build_document(to_jsonb(s), %1$L, %2$L::text[]) as doc, page.key
+        select typesense_sync.build_document(s, %1$L, %2$L::text[]) as doc, page.key
         from page join %3$s s on s.%1$I = page.key
         order by page.key
         for share of s
