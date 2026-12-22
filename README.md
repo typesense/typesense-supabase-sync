@@ -31,6 +31,7 @@ flowchart LR
 - **Acknowledge.** The Edge Function upserts in bulk (JSONL import) and deletes by id, then replies with any events that failed. Every few seconds the cron job reads the `pg_net` responses, deletes delivered events, and reschedules failures with exponential backoff. Requests that time out or get lost are retried as well.
 - **Ordering.** Only the oldest undelivered event of a document can be in flight, so an older version never overwrites a newer one.
 - **Backfill.** Each page locks its source rows for reading while it queues the documents. Concurrent edits or deletes may briefly wait for that page. Use a smaller `pageSize` with `kit.backfill()` on busy tables.
+- **Cron history.** Once an hour the sync job removes its own completed runs older than seven days from `cron.job_run_details`.
 
 If dispatch fails, the change stays in the outbox for the cron job. Capture runs in the same transaction as the application write. A capture error rolls back that write to prevent silent data loss. Remove the sync before dropping or renaming an ID column or changing its constraints.
 

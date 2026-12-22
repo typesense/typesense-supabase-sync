@@ -330,6 +330,24 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect((await documents()).map((d) => [d.title, d.price])).toEqual([['Kettle', 31]]);
   });
 
+  it('prunes only old completed runs of its own cron job, at most hourly', async () => {
+    await db.begin(async (tx) => {
+      await tx`insert into cron.job_run_details (jobid, runid, username, end_time)
+        select cron_job_id, -1, current_user, now() - interval '8 days' from typesense_sync.settings
+        union all select cron_job_id, -2, current_user, now() from typesense_sync.settings
+        union all select cron_job_id, -3, current_user, null from typesense_sync.settings
+        union all select -1, -4, current_user, now() - interval '8 days'`;
+      await tx`update typesense_sync.settings set last_cron_cleanup = null`;
+      await tx`select typesense_sync.prune_cron_history()`;
+      await tx`update cron.job_run_details set end_time = now() - interval '8 days' where runid = -2`;
+      await tx`select typesense_sync.prune_cron_history()`;
+      const kept =
+        await tx`select runid::int from cron.job_run_details where runid < 0 order by runid`;
+      expect(kept.map((r) => r.runid)).toEqual([-4, -3, -2]);
+      await tx`delete from cron.job_run_details where runid < 0`;
+    });
+  });
+
   it('delivers through the cron job without manual flushes', async () => {
     await sql(`insert into public.${TABLE} (title, price) values ('Chair', 50)`);
     const deadline = Date.now() + 20_000;

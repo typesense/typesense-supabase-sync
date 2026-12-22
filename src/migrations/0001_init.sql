@@ -11,6 +11,8 @@ create extension if not exists pg_cron;
 create table typesense_sync.settings (
   id boolean primary key default true check (id),
   kit_version text not null,
+  cron_job_id bigint not null,
+  last_cron_cleanup timestamptz,
   batch_size int not null default 250 check (batch_size > 0),
   max_batches int not null default 8 check (max_batches > 0),
   max_attempts int not null default 20 check (max_attempts > 0),
@@ -339,6 +341,31 @@ begin
 end;
 $$;
 
+create function typesense_sync.prune_cron_history()
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_job_id bigint;
+begin
+  update typesense_sync.settings
+  set last_cron_cleanup = now()
+  where last_cron_cleanup is null or last_cron_cleanup < now() - interval '1 hour'
+  returning cron_job_id into v_job_id;
+  if found then
+    begin
+      delete from cron.job_run_details
+      where jobid = v_job_id and username = current_user
+        and end_time < now() - interval '7 days';
+    exception when insufficient_privilege or undefined_table then
+      raise warning 'typesense_sync: unable to prune cron history: %', sqlerrm;
+    end;
+  end if;
+end;
+$$;
+
 create function typesense_sync.tick()
 returns int
 language plpgsql
@@ -350,6 +377,7 @@ begin
     return 0;
   end if;
   perform typesense_sync.collect();
+  perform typesense_sync.prune_cron_history();
   return typesense_sync.dispatch();
 end;
 $$;
@@ -404,13 +432,20 @@ security definer
 set search_path = ''
 as $$
 begin
-  insert into typesense_sync.settings (id, kit_version)
-  values (true, p_kit_version)
-  on conflict (id) do update set kit_version = excluded.kit_version;
+  if exists (
+    select 1 from cron.job j
+    where j.jobname = 'typesense-sync' and j.username = current_user
+      and not exists (select 1 from typesense_sync.settings where cron_job_id = j.jobid)
+  ) then
+    raise exception 'A cron job named typesense-sync already exists';
+  end if;
+  insert into typesense_sync.settings (id, kit_version, cron_job_id)
+  values (true, p_kit_version, cron.schedule('typesense-sync', p_schedule, 'select typesense_sync.tick()'))
+  on conflict (id) do update
+  set kit_version = excluded.kit_version, cron_job_id = excluded.cron_job_id;
 
   perform typesense_sync.set_secret('typesense_sync_endpoint', p_endpoint);
   perform typesense_sync.set_secret('typesense_sync_secret', p_secret);
-  perform cron.schedule('typesense-sync', p_schedule, 'select typesense_sync.tick()');
 end;
 $$;
 
@@ -584,7 +619,9 @@ begin
     perform typesense_sync.remove_table(t.source);
   end loop;
 
-  perform cron.unschedule(jobid) from cron.job where jobname = 'typesense-sync';
+  perform cron.unschedule(j.jobid) from cron.job j
+  join typesense_sync.settings s on s.cron_job_id = j.jobid
+  where j.jobname = 'typesense-sync' and j.username = current_user;
   delete from vault.secrets where name in ('typesense_sync_endpoint', 'typesense_sync_secret');
 end;
 $$;
