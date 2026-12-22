@@ -1,5 +1,10 @@
 import { describe, expect, it } from '@rstest/core';
-import { LATEST_SCHEMA_VERSION, migrate, migrations } from '../../src/migrations/index.ts';
+import {
+  appliedVersions,
+  LATEST_SCHEMA_VERSION,
+  migrate,
+  migrations,
+} from '../../src/migrations/index.ts';
 import { literal, qualifiedTable, textArray } from '../../src/sql.ts';
 
 describe('migrations', () => {
@@ -10,16 +15,33 @@ describe('migrations', () => {
 
   it('applies only pending migrations in transactions', async () => {
     const statements: string[] = [];
-    const sql = async <T>(query: string) => {
+    const sql = async (query: string) => {
       statements.push(query);
-      return (query.includes('array_agg(version') ? [{ version: [] }] : []) as T[];
+      return [];
     };
     expect(await migrate(sql)).toEqual([1]);
     expect(statements.at(-1)).toMatch(/^begin;[\s\S]*commit;$/);
 
     const upToDate = async <T>(query: string) =>
-      (query.includes('array_agg(version') ? [{ version: [1] }] : []) as T[];
+      (query.startsWith('select version') ? [{ version: 1 }] : []) as T[];
     expect(await migrate(upToDate)).toEqual([]);
+  });
+
+  it('distinguishes missing installations from probe or migration read failures', async () => {
+    expect(await appliedVersions(async <T>() => [{ present: false }] as T[])).toEqual([]);
+    await expect(appliedVersions(async () => [])).rejects.toThrow('installation status');
+    await expect(
+      appliedVersions(async () => {
+        throw new Error('connection lost');
+      }),
+    ).rejects.toThrow('connection lost');
+    const denied = async <T>(query: string) => {
+      if (query.includes('to_regclass')) return [{ present: true }] as T[];
+      if (query.startsWith('select version')) throw new Error('permission denied');
+      return [];
+    };
+    await expect(appliedVersions(denied)).rejects.toThrow('permission denied');
+    await expect(migrate(denied)).rejects.toThrow('permission denied');
   });
 });
 

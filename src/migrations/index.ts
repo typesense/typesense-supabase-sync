@@ -22,21 +22,28 @@ create table if not exists typesense_sync.migrations (
 `;
 
 export async function appliedVersions(sql: SqlExecutor): Promise<number[]> {
-  const rows = await sql<{ version: number }>(`
-    select coalesce(
-      (select array_agg(version order by version) from typesense_sync.migrations),
-      '{}'
-    ) as version
-    where to_regclass('typesense_sync.migrations') is not null
-  `).catch(() => []);
-  const versions = rows[0]?.version as unknown;
-  return Array.isArray(versions) ? versions.map(Number) : [];
+  // A WHERE clause cannot guard a reference to a missing relation at parse time.
+  const [row] = await sql<{ present: boolean }>(
+    "select to_regclass('typesense_sync.migrations') is not null as present",
+  );
+  if (typeof row?.present !== 'boolean') throw new Error('Could not determine installation status');
+  return row.present ? readVersions(sql) : [];
+}
+
+async function readVersions(sql: SqlExecutor): Promise<number[]> {
+  const rows = await sql<{ version: number }>(
+    'select version from typesense_sync.migrations order by version',
+  );
+  return rows.map(({ version }) => {
+    if (!Number.isInteger(version) || version < 1) throw new Error('Invalid migration version');
+    return version;
+  });
 }
 
 /** Applies pending migrations, each in its own transaction. Returns the versions applied. */
 export async function migrate(sql: SqlExecutor): Promise<number[]> {
   await sql(bootstrap);
-  const applied = new Set(await appliedVersions(sql));
+  const applied = new Set(await readVersions(sql));
   const done: number[] = [];
   for (const migration of migrations) {
     if (applied.has(migration.version)) continue;
