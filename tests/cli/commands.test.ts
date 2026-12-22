@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { describe, expect, it } from '@rstest/core';
 
 // Exercise the distributed CLI against a loopback API with no ambient credentials.
-async function run(args: string[], failed = 0) {
+async function run(args: string[], failed = 0, yes = true) {
   const paths: string[] = [];
   const queries: string[] = [];
   let introspections = 0;
@@ -59,7 +59,7 @@ async function run(args: string[], failed = 0) {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('No local test server');
     const url = `http://127.0.0.1:${address.port}`;
-    const child = spawn(process.execPath, ['dist/cli.js', ...args, '--yes'], {
+    const child = spawn(process.execPath, ['dist/cli.js', ...args, ...(yes ? ['--yes'] : [])], {
       env: {
         SUPABASE_PROJECT_REF: 'test',
         SUPABASE_ACCESS_TOKEN: 'test',
@@ -100,6 +100,20 @@ describe('built CLI', () => {
     const result = await run(['add', 'products', '--columns', ',']);
     expect(result.code).toBe(1);
     expect(result.paths).toEqual([]);
+  });
+  it('rejects unknown options, missing values, surplus arguments and unattended sync without --yes', async () => {
+    for (const args of [
+      ['add', 'products', '--column', 'title'],
+      ['init', '--dry-run'],
+      ['add', 'products', 'other'],
+      ['add', 'products', '--columns'],
+    ]) {
+      expect(await run(args)).toMatchObject({ code: 1, paths: [] });
+    }
+    expect(await run(['add', 'products'], 0, false)).toMatchObject({ code: 1, paths: [] });
+    const result = await run(['add', 'products', '--columns', 'title', '--no-backfill']);
+    expect(result.code).toBe(0);
+    expect(result.queries.some((q) => q.includes('typesense_sync.backfill'))).toBe(false);
   });
   it('prints only the explicitly requested key on stdout', async () => {
     const result = await run(['search-key', 'products']);

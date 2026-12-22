@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { type ParseArgsConfig, parseArgs } from 'node:util';
 import * as p from '@clack/prompts';
-import { defineCommand, runCommand, runMain } from 'citty';
+import { type ArgsDef, defineCommand, runCommand, runMain } from 'citty';
 import type { AddTableOptions, SyncKit, SyncStatus } from '../kit.ts';
 import { VERSION } from '../version.ts';
 import { connectionArgs, createKit, splitList, task, unwrap } from './context.ts';
@@ -52,7 +53,7 @@ async function reviewTables(
     // Pin the reviewed list even if another column is added during installation.
     plans.push({ table, collection, idColumn, columns: preview.columns, backfill: args.backfill });
   }
-  if (!args.yes && p.isTTY(process.stdout) && !p.isCI()) {
+  if (!args.yes) {
     const ok = unwrap(
       await p.confirm({ message: 'Copy these columns to Typesense?', initialValue: false }),
     );
@@ -303,24 +304,62 @@ const uninstall = defineCommand({
   },
 });
 
+const commands = {
+  init,
+  add,
+  remove,
+  backfill,
+  status,
+  retry,
+  upgrade,
+  'search-key': searchKey,
+  uninstall,
+};
+
 const main = defineCommand({
   meta: {
     name: 'typesense-supabase-sync',
     version: VERSION,
     description: 'Keep Typesense collections in sync with Supabase tables',
   },
-  subCommands: {
-    init,
-    add,
-    remove,
-    backfill,
-    status,
-    retry,
-    upgrade,
-    'search-key': searchKey,
-    uninstall,
-  },
+  subCommands: commands,
 });
+
+// Citty accepts unknown options and surplus positionals. Validate the raw
+// command before prompting or making any API calls, especially for --columns.
+function validateArgs([name, ...args]: string[]) {
+  if (!name || !Object.hasOwn(commands, name)) throw new Error('Expected a valid command');
+  const command = commands[name as keyof typeof commands];
+  const options: NonNullable<ParseArgsConfig['options']> = {};
+  let count = 0;
+  for (const [key, arg] of Object.entries(command.args as ArgsDef)) {
+    if (arg.type === 'positional') count++;
+    else
+      options[key] = {
+        type: arg.type === 'boolean' ? 'boolean' : 'string',
+        ...(key === 'yes' ? { short: 'y' } : {}),
+      };
+  }
+  if ('backfill' in options) options['no-backfill'] = { type: 'boolean' };
+  const { positionals, values } = parseArgs({
+    args,
+    options,
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length !== count)
+    throw new Error(`Expected ${count} positional argument(s) for ${name}`);
+  if (Object.values(values).some((value) => typeof value === 'string' && !value.trim())) {
+    throw new Error('Missing option value');
+  }
+  if (
+    ['init', 'add', 'uninstall'].includes(name) &&
+    !values.yes &&
+    (!p.isTTY(process.stdin) || !p.isTTY(process.stdout) || p.isCI())
+  ) {
+    throw new Error('Pass --yes to confirm in non-interactive mode');
+  }
+}
 
 const argv = process.argv.slice(2);
 const wantsHelp =
@@ -330,6 +369,7 @@ if (wantsHelp) {
   await runMain(main);
 } else {
   try {
+    validateArgs(argv);
     await runCommand(main, { rawArgs: argv });
   } catch (error) {
     p.log.error(error instanceof Error ? error.message : String(error));

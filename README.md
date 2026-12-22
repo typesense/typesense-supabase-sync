@@ -51,7 +51,7 @@ If dispatch fails, the change stays in the outbox for the cron job. Capture runs
 
 ## CLI
 
-Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `--typesense-api-key`, or reads `SUPABASE_PROJECT_REF`, `SUPABASE_ACCESS_TOKEN`, `TYPESENSE_URL` and `TYPESENSE_API_KEY`. Inside a directory linked with `supabase link`, the project ref is picked up automatically. Pass `--yes` to disable prompts, for CI.
+Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `--typesense-api-key`, or reads `SUPABASE_PROJECT_REF`, `SUPABASE_ACCESS_TOKEN`, `TYPESENSE_URL` and `TYPESENSE_API_KEY`. Inside a directory linked with `supabase link`, the project ref is picked up automatically. Pass `--yes` to disable prompts. Non-interactive `init`, `add` and `uninstall` require it. Unknown options and extra positional arguments fail before any API calls.
 
 | Command                                                                    | Description                                         |
 | -------------------------------------------------------------------------- | --------------------------------------------------- |
