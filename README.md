@@ -1,196 +1,182 @@
 # typesense-supabase-sync
 
-Keep [Typesense](https://typesense.org) collections in sync with [Supabase](https://supabase.com) Postgres tables. Inserts, updates and deletes are captured by triggers and delivered to Typesense within seconds, with retries.
+Backfill [Supabase](https://supabase.com) Postgres tables into [Typesense](https://typesense.org), then sync inserts, updates and deletes within seconds with automatic retries.
+
+## Quick start
+
+You'll need Node.js 22+, a Supabase project and [personal access token](https://supabase.com/dashboard/account/tokens), and the URL and admin key for [Typesense Cloud](https://cloud.typesense.org) or a self-hosted server.
+
+**Supabase Row Level Security (RLS) doesn't apply in Typesense.** The default sync copies every row and supported column. For private data, limit columns, keep the parent key private and issue [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) server-side with enforced user or tenant filters.
 
 ```bash
+# Interactive setup
 npx typesense-supabase-sync init
-```
 
-**Supabase Row Level Security does not apply in Typesense.** The default sync includes all rows and all supported columns. For private or multi-tenant data, restrict the columns and generate [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) on your server with enforced filters. Keep the parent key private.
-
-`init` asks for a Supabase access token, a project, your Typesense URL and admin key, and the tables to sync. It previews the fields before making changes. After confirmation it performs the following steps.
-
-1. Installs a `typesense_sync` schema with triggers, an outbox table and a `pg_cron` job.
-2. Deploys the `typesense-sync` Edge Function and stores the Typesense credentials as function secrets.
-3. Creates a Typesense collection per table, with a schema inferred from the table's columns.
-4. Backfills existing rows.
-
-To sync a subset of columns, pass `--columns`. The identifier is always included. Use `add` separately when you need different columns per table.
-
-```bash
+# Or specify a table and columns (ID always included)
 npx typesense-supabase-sync init --tables public.products --columns title,description,price
 ```
 
-Creating a search key is a separate action. Run `npx typesense-supabase-sync search-key products` to grant search access to every record in the collection. Only distribute this key directly to browsers when all indexed data is public.
+`init` prompts for credentials, project and tables. Review the fields before confirming. The kit enables `pg_net` and `pg_cron`, configures Vault, installs the `typesense_sync` schema and triggers, deploys the `typesense-sync` Edge Function, creates missing collections and queues existing rows.
 
-## How it works
-
-```mermaid
-flowchart LR
-  T[(your table)] -- row trigger --> O[(typesense_sync.outbox)]
-  O -- pg_net on commit / pg_cron --> F[Edge Function]
-  F -- import / delete --> TS[(Typesense)]
-  F -. per-event results .-> O
-```
-
-- **Capture.** An `AFTER INSERT OR UPDATE OR DELETE` trigger writes each change to `typesense_sync.outbox`. A newer change replaces any undelivered one for the same row. Updates that don't touch synced columns are ignored.
-- **Dispatch.** A statement-level trigger sends the transaction's changes with `pg_net`. The HTTP request is only queued if the transaction commits, so rolled-back writes never reach Typesense.
-- **Acknowledge.** The Edge Function upserts in bulk (JSONL import) and deletes by id, then replies with any events that failed. Every few seconds the cron job reads the `pg_net` responses, deletes delivered events, and reschedules failures with exponential backoff. Requests that time out or get lost are retried as well.
-- **Ordering.** The outbox dispatches the oldest pending event for each document first. The Edge Function shares a single deadline across a batch, capped at 25 seconds and 85% of the configured pg_net timeout.
-- **Backfill.** Each page locks its source rows for reading while it queues the documents. Concurrent edits or deletes may briefly wait for that page. Use a smaller `pageSize` with `kit.backfill()` on busy tables.
-- **Cron history.** Once an hour the sync job removes its own completed runs older than seven days from `cron.job_run_details`.
-
-If dispatch fails, the change stays in the outbox for the cron job. Capture runs in the same transaction as the application write. A capture error rolls back that write to prevent silent data loss. Remove the sync before dropping or renaming an ID column or changing its constraints.
-
-## Requirements
-
-- A Supabase project. `pg_net`, `pg_cron` and Vault are enabled automatically.
-- A [Supabase personal access token](https://supabase.com/dashboard/account/tokens).
-- A Typesense server or [Typesense Cloud](https://cloud.typesense.org) cluster, and an admin API key.
-- Node.js 22+.
+Check progress with `npx typesense-supabase-sync status`. Optionally run `npx typesense-supabase-sync search-key products` to grant search access to every indexed row and field. **Share this key with browsers only for public data.**
 
 ## CLI
 
-Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `--typesense-api-key`, or reads `SUPABASE_PROJECT_REF`, `SUPABASE_ACCESS_TOKEN`, `TYPESENSE_URL` and `TYPESENSE_API_KEY`. Inside a directory linked with `supabase link`, the project ref is picked up automatically. Pass `--yes` to disable prompts. Non-interactive `init`, `add` and `uninstall` require it. Unknown options and extra positional arguments fail before any API calls.
+Run `npx typesense-supabase-sync <command>`. Separate list values with commas. Use `add` for per-table column selections.
 
-| Command                                                                    | Description                                         |
-| -------------------------------------------------------------------------- | --------------------------------------------------- |
-| `init [--tables a,b] [--columns x,y]`                                      | Install into a project and optionally sync tables   |
-| `add <table> [--collection] [--id-column] [--columns a,b] [--no-backfill]` | Sync a table                                        |
-| `remove <table> [--drop-collection]`                                       | Stop syncing a table                                |
-| `backfill <table> [--wait]`                                                | Re-index rows. `--wait` exits nonzero on failures   |
-| `status [--json]`                                                          | Backlog, failures and the last error per table      |
-| `retry`                                                                    | Retry changes that exhausted their attempts         |
-| `upgrade`                                                                  | Apply new migrations and redeploy the Edge Function |
-| `search-key <collections>`                                                 | Create a search-only API key                        |
-| `uninstall [--drop-collections]`                                           | Remove everything from the project                  |
+| Command                                       | Purpose                                                     |
+| --------------------------------------------- | ----------------------------------------------------------- |
+| `init [--tables a,b] [--columns x,y]`         | Install and optionally sync tables                          |
+| `add <table> [--columns x,y] [--no-backfill]` | Set `--collection name` and `--id-column key` if needed     |
+| `status [--json]`                             | Show backlog, failures and last error per table             |
+| `backfill <table> [--wait]`                   | Reindex rows. `--wait` exits nonzero on failure             |
+| `retry`                                       | Retry changes that reached the attempt limit                |
+| `search-key <collections>`                    | Print a new search-only key                                 |
+| `upgrade`                                     | Apply pending migrations in order and redeploy the function |
+| `remove <table> [--drop-collection]`          | Stop syncing one table                                      |
+| `uninstall [--drop-collections]`              | Remove the installation                                     |
+
+For all commands, flags override environment variables. The CLI also detects projects linked with `supabase link`.
+
+| Flag                  | Environment variable    |
+| --------------------- | ----------------------- |
+| `--project-ref`       | `SUPABASE_PROJECT_REF`  |
+| `--access-token`      | `SUPABASE_ACCESS_TOKEN` |
+| `--typesense-url`     | `TYPESENSE_URL`         |
+| `--typesense-api-key` | `TYPESENSE_API_KEY`     |
+
+`--yes` skips prompts. Non-interactive `init`, `add` and `uninstall` require it. Unknown options and extra arguments fail before API calls. `init` and `upgrade` accept `--schedule` (default `10 seconds`) and `--functions-url` (base URL).
 
 ## Schema mapping
 
-Use one physical collection per source table. Collection aliases and collections marked as owned by another installation are rejected. For tables with the same name in different schemas, use `add --collection` to give each a distinct collection. Remove an existing mapping before changing its collection or document ID.
+Each table gets its own collection, named after the table by default. Use `--collection` to distinguish same-named tables across schemas. Aliases and collections marked for another installation are rejected.
 
-When removing columns with `add --columns`, the kit requires a backfill and waits for delivery. If the collection still requires an omitted field, update the collection schema or rebuild the collection first. For sensitive changes, restrict search access until you verify the stored documents. A backfill only updates rows that still exist in Postgres.
+The single-column primary key becomes a string `id`. Use `--id-column` to override it or handle missing or composite keys. The chosen column must be `NOT NULL` with an immediate, non-partial, single-column unique index. Choosing another column omits the original `id`. Timestamp IDs use UTC.
 
-Remove a mapping before dropping its table. If the table is already gone, `status` shows the original name and `source_missing: true` in JSON. Run `remove` with that name before syncing a recreated table. Rebuild the collection if you need to clear old documents.
+| Postgres                                           | Inferred Typesense field        |
+| -------------------------------------------------- | ------------------------------- |
+| `text`, `varchar`, `char`, `citext`, `uuid`, enums | `string`                        |
+| `int2`, `int4`                                     | `int32`                         |
+| `int8`                                             | `int64`                         |
+| `float4`, `float8`, `numeric`                      | `float`                         |
+| `bool`                                             | `bool`                          |
+| `date`, `timestamp`, `timestamptz`                 | `int64` (sortable Unix seconds) |
+| `json`, `jsonb`                                    | `string`                        |
+| Arrays of supported types                          | `type[]`                        |
 
-The kit marks collections it creates with an installation ID in `metadata.typesense_supabase_sync`. The `--drop-collection` and `--drop-collections` options only delete collections with that installation's marker. Pre-existing collections are preserved.
+Nullable and JSON fields are optional. The kit omits `null` values and skips unsupported types including `bytea`, `tsvector` and PostGIS types.
 
-When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one. The column must be `NOT NULL` and have an immediate, non-partial unique index on that column alone. If you select another column as the identifier, the original `id` field is omitted.
+- **JSON fields** keep strings as-is, convert numbers and booleans to text and serialize objects and arrays as JSON strings. For consistent nested shapes, pre-create an `object` or `object[]` field with `enable_nested_fields: true`.
+- **Bigints** stay exact through import, including arrays. JavaScript clients may round large integers when parsing JSON. Use `string` for exact identifiers.
+- **Custom collections** support facets, sorting and embeddings. Create yours before `add`. Conversion follows destination types, including `timestamptz` to `int64` and numeric strings to `float`.
 
-| Postgres                                           | Typesense                        |
-| -------------------------------------------------- | -------------------------------- |
-| `text`, `varchar`, `char`, `citext`, `uuid`, enums | `string`                         |
-| `int2`, `int4`                                     | `int32`                          |
-| `int8`                                             | `int64`                          |
-| `float4`, `float8`, `numeric`                      | `float`                          |
-| `bool`                                             | `bool`                           |
-| `date`, `timestamp`, `timestamptz`                 | `int64` (Unix seconds, sortable) |
-| `json`, `jsonb`                                    | `string`                         |
-| arrays of the above                                | `type[]`                         |
+## Changes and recovery
 
-Other types, such as `bytea`, `tsvector` and PostGIS types, are skipped. To control the schema yourself (facets, sorting, embeddings), create the collection before running `add`. Values are converted using the collection's field types, so `timestamptz` columns can target `int64` fields and numeric strings can target `float`.
+| Situation                                | Action                                                                                                                                                                                                |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status --json` shows `incomplete: true` | Rerun `init` with the original settings or run `uninstall`.                                                                                                                                           |
+| New columns                              | Update the collection schema if needed, then rerun `add` to include them.                                                                                                                             |
+| Fewer columns                            | Update or rebuild the collection if omitted fields are required. Removing fields with `add --columns` requires a backfill and waits for delivery. Restrict search until you verify sensitive changes. |
+| Table, collection or ID changes          | Run `remove` before dropping a table, switching collections or changing the ID column, its name or constraints.                                                                                       |
+| `source_missing: true`                   | Run `remove` with the original table name from `status --json` before syncing its replacement.                                                                                                        |
 
-JSON columns can contain different shapes in each row. With an inferred schema, the kit keeps strings as text, converts numbers and booleans to text and serializes arrays and objects as JSON strings. For nested search on consistently shaped objects, pre-create a collection with `enable_nested_fields: true` and an `object` or `object[]` field.
+Delivery is **at least once**. A timed-out write can still finish in Typesense. Backfill repairs existing rows only. The kit skips `TRUNCATE`. To clear stale documents after truncation or missed deletes, recreate the collection and backfill.
 
-Nullable columns and JSON columns become optional fields, and `null` values are omitted from documents. Timestamp identifiers use UTC for both backfills and live changes.
+## How sync works
 
-The Edge Function preserves exact `bigint` values, including arrays. JavaScript search clients can round integers beyond the safe range when parsing JSON. Use a string field in a custom collection for identifiers that clients must read exactly.
+```mermaid
+flowchart LR
+  T[(Postgres table)] -- row trigger --> O[(typesense_sync.outbox)]
+  O -- pg_net on commit / pg_cron --> F[Edge Function]
+  F -- bulk upsert / delete by ID --> TS[(Typesense)]
+  F -. per-event results .-> O
+```
 
-## Using it as a library
+1. An `AFTER` row trigger skips unchanged documents and replaces pending or failed events per ID. Capture errors roll back the write.
+2. A statement trigger dispatches the oldest eligible event per ID. Only committed requests leave Postgres. Dispatch failures stay queued.
+3. The function upserts in bulk via JSONL and deletes by ID. Each batch gets 85% of the configured `pg_net` timeout, capped at 25 seconds.
+4. Cron reads responses, removes successes and retries failures, timeouts and lost requests with exponential backoff. Hourly, it clears its own completed runs older than seven days from `cron.job_run_details`.
 
-The CLI is a thin wrapper around `SyncKit`, which works in any runtime with `fetch`:
+Backfills take shared row locks per page, which can briefly delay edits and deletes. Reduce the 5,000-row default with `kit.backfill('products', { pageSize: 500 })`.
+
+<details>
+<summary>Credentials, ownership and cleanup</summary>
+
+- Vault stores the function URL and shared secret. The Edge Function reads that secret and Typesense credentials from function secrets. With `verify_jwt = false`, it checks the shared secret on every request. `anon` and `authenticated` cannot access `typesense_sync`.
+- Setup rejects unrecognized sync schemas and conflicting triggers, functions or secrets. The function display name includes the installation ID for recovery after lost deployment responses. The saved function ID then establishes ownership. Upgrades preserve the secret.
+- Uninstall before changing delivery targets or slugs. Cleanup uses saved function IDs, slugs, secret names and Vault IDs without cascading. Drop flags only delete collections with this installation's `metadata.typesense_supabase_sync` marker.
+- Postgres tracks generated key IDs, cluster URLs, descriptions and collections. `remove` revokes matching keys, including multi-collection keys. `uninstall` revokes all remaining tracked keys even for retained collections. Keys created outside the kit remain valid.
+
+</details>
+
+## Library
+
+`SyncKit` powers the CLI. It uses `fetch` and bundles SQL and function sources as strings, so installs need no filesystem.
 
 ```ts
 import { ManagementClient, personalAccessToken, SyncKit } from 'typesense-supabase-sync';
 
+const env = process.env;
+const token = personalAccessToken(env.SUPABASE_ACCESS_TOKEN!);
 const kit = new SyncKit({
-  projectRef: 'abcdefghijklmnop',
-  management: new ManagementClient({
-    token: personalAccessToken(process.env.SUPABASE_ACCESS_TOKEN!),
-  }),
-  typesense: { url: 'https://xyz.a1.typesense.net', apiKey: process.env.TYPESENSE_API_KEY! },
+  projectRef: env.SUPABASE_PROJECT_REF!,
+  management: new ManagementClient({ token }),
+  typesense: { url: env.TYPESENSE_URL!, apiKey: env.TYPESENSE_API_KEY! },
 });
 
 await kit.install();
-await kit.addTable({ table: 'public.products', columns: ['name', 'description', 'price'] });
+await kit.addTable({ table: 'public.products', columns: ['title', 'description', 'price'] });
 console.log(await kit.status());
 ```
 
-### OAuth integrations
+<details>
+<summary>OAuth and custom delivery endpoints</summary>
 
-All project changes go through the [Supabase Management API](https://supabase.com/docs/reference/api/introduction), and every call takes its token from a `TokenProvider`. Moving from a personal access token to a [Supabase OAuth app](https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration) only means swapping the provider:
+Each [Supabase Management API](https://supabase.com/docs/reference/api/introduction) request uses a `TokenProvider`. For a [Supabase OAuth app](https://supabase.com/docs/guides/integrations/build-a-supabase-oauth-integration), configure `REQUIRED_OAUTH_SCOPES`. Edge Function deployments need read/write access to functions and secrets for ownership checks, deployment and cleanup. External endpoints need neither scope group.
 
 ```ts
-import {
-  buildAuthorizeUrl,
-  createPkcePair,
-  createState,
-  exchangeCode,
-  ManagementClient,
-  OAuthTokenProvider,
-  SyncKit,
-} from 'typesense-supabase-sync';
+import * as sync from 'typesense-supabase-sync';
 
 const client = { clientId, clientSecret, redirectUri: 'https://example.com/supabase/callback' };
+const pkce = await sync.createPkcePair();
+const state = sync.createState();
+const url = sync.buildAuthorizeUrl(client, { state, codeChallenge: pkce.challenge });
 
-// 1. Redirect the user (keep `pkce.verifier` and `state` in their session)
-const pkce = await createPkcePair();
-const state = createState();
-const authorizeUrl = buildAuthorizeUrl(client, { state, codeChallenge: pkce.challenge });
+// Save state and pkce.verifier in the session, then redirect to url.
+// In the callback, verify state before exchanging the code.
+const tokens = await sync.exchangeCode(client, { code, codeVerifier: pkce.verifier });
+await saveEncrypted(tokens);
 
-// 2. In the callback
-const tokens = await exchangeCode(client, { code, codeVerifier: pkce.verifier });
-
-// 3. Later, with tokens loaded from (encrypted) storage
-const token = new OAuthTokenProvider({ client, tokens, onTokens: saveEncrypted });
-const kit = new SyncKit({ projectRef, management: new ManagementClient({ token }), typesense });
+const token = new sync.OAuthTokenProvider({ client, tokens, onTokens: saveEncrypted });
+const management = new sync.ManagementClient({ token });
+const kit = new sync.SyncKit({ projectRef, management, typesense });
 await kit.install({
   target: { type: 'endpoint', url: 'https://ingest.example.com/supabase', secret },
 });
 ```
 
-- Tokens are refreshed before they expire, and once more after a `401`. When that fails, `AuthorizationRevokedError` is thrown, which means the user revoked access.
-- `REQUIRED_OAUTH_SCOPES` lists the scopes to configure on the OAuth app. The Edge Function target needs read and write access to functions and secrets so it can check ownership before deploying or removing resources. An external endpoint needs neither.
-- With `target: { type: 'endpoint' }`, the database delivers to a URL you host instead of the bundled Edge Function. That endpoint has to speak the same protocol, so `createHandler` from this package can serve it as-is.
-- A successful endpoint response must be HTTP 2xx with JSON such as `{"processed":1,"failed":[{"id":42,"error":"invalid field"}]}`. Count only successful events in `processed`. Each failure must include its unique outbox event ID and error message. An incomplete or invalid response retries the whole batch.
-- Edge Function sources and SQL migrations are bundled as strings, so installs need no filesystem access.
+Load saved tokens from encrypted storage on later requests. Tokens refresh before expiry and once after a `401`. Handle `AuthorizationRevokedError` by requesting reauthorization.
 
-## Security
+For a custom endpoint, use `createHandler` or reply with HTTP 2xx and JSON such as `{"processed":1,"failed":[{"id":42,"error":"invalid field"}]}`. Count only successes in `processed`. Include each failure's unique outbox event ID and message. Invalid or incomplete responses retry the whole batch.
 
-- Row Level Security doesn't apply in Typesense. Only sync columns that are safe to search, or use [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) to filter per user or tenant.
-- The Typesense admin key is stored as an Edge Function secret. The function URL and shared secret are stored in Vault.
-- Installation refuses an unrecognized `typesense_sync` schema, conflicting trigger or function names, and conflicting secrets. Uninstall removes kit objects without cascading into unrelated database objects. It uses the saved function ID, slug, secret names and Vault IDs. Changing delivery targets or slugs requires uninstalling first.
-- The kit records generated search key IDs, cluster addresses, descriptions and collection names in Postgres. Removing a table revokes every key issued by the kit for that collection, including multi-collection keys. Uninstall revokes all remaining tracked keys, even when you keep the collections. Keys created outside the kit are left alone.
-- The Edge Function is deployed with `verify_jwt = false` and only accepts requests carrying the shared secret.
-- `anon` and `authenticated` have no access to the `typesense_sync` schema.
-
-## Recovering an interrupted installation
-
-If `status --json` shows `incomplete: true`, rerun `init` with the original settings to resume, or use `uninstall` to clean up. The function display name contains the installation ID so the kit can recognize a deployment whose response was lost. Once recorded, the function ID determines ownership. Ordinary upgrades keep the existing shared secret.
-
-## Limitations
-
-- `TRUNCATE` isn't captured. Run `backfill` after recreating the collection.
-- New columns aren't synced automatically. Run `add` again to pick them up, after updating the collection schema if needed.
-- Composite primary keys need `--id-column` pointing at a unique column.
-- Delivery is at least once. A timeout can occur after Typesense accepts a write. Aborting a request cannot cancel work already accepted by the server. If late writes cause drift, backfill affected records or rebuild the collection to clear stale deletions.
+</details>
 
 ## Development
 
 ```bash
 bun install
-docker compose --env-file /dev/null up -d --wait   # Disposable Postgres and Typesense
-bun run test               # unit tests
-bun run build && bun run test:cli  # exercise the packaged CLI
-bun run test:integration   # Postgres → pg_net → Edge Function (Deno) → Typesense
-bun run typecheck          # tsc + deno check
+docker compose --env-file /dev/null up -d --wait
+bun run test                     # Unit tests
+bun run build && bun run test:cli # Packaged CLI
+bun run test:integration         # Postgres → pg_net → Deno → Typesense
+bun run typecheck                # TypeScript and Deno
 bun run lint
 ```
 
-Integration tests only connect to loopback services. They require the test marker from `compose.yml` and an unused sync schema. They ignore application URLs and credentials. Use `SYNC_TEST_POSTGRES_PORT`, `SYNC_TEST_TYPESENSE_PORT` and `SYNC_TEST_TYPESENSE_API_KEY` to override the defaults for both Compose and the tests. When using the default test key, leave `TYPESENSE_API_KEY` unset in the shell.
+Integration tests ignore application URLs and credentials. They require loopback services, the Compose test marker and an unused sync schema. Override both Compose and tests with `SYNC_TEST_POSTGRES_PORT`, `SYNC_TEST_TYPESENSE_PORT` and `SYNC_TEST_TYPESENSE_API_KEY`. For the default test key, unset `TYPESENSE_API_KEY` in the shell.
 
-Database changes ship as new files in `src/migrations`. Never edit a released migration. `upgrade` applies pending migrations in order.
+Add new SQL files in `src/migrations`. Never edit a released migration.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)
