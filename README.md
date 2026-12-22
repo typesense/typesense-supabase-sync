@@ -164,6 +164,10 @@ await kit.install({
 - The Edge Function is deployed with `verify_jwt = false` and only accepts requests carrying the shared secret.
 - `anon` and `authenticated` have no access to the `typesense_sync` schema.
 
+## Recovering an interrupted installation
+
+If `status --json` shows `incomplete: true`, rerun `init` with the original settings to resume, or use `uninstall` to clean up. The function display name contains the installation ID so the kit can recognize a deployment whose response was lost. Once recorded, the function ID determines ownership. Ordinary upgrades keep the existing shared secret.
+
 ## Limitations
 
 - `TRUNCATE` isn't captured. Run `backfill` after recreating the collection.

@@ -18,6 +18,7 @@ export interface FunctionFile {
 
 export interface DeployFunctionOptions {
   slug: string;
+  name?: string;
   entrypoint: string;
   files: FunctionFile[];
   verifyJwt?: boolean;
@@ -86,7 +87,7 @@ export class ManagementClient {
   }
 
   /** Scope: edge_functions:read */
-  listFunctions(ref: string): Promise<{ id: string; slug: string }[]> {
+  listFunctions(ref: string): Promise<{ id: string; slug: string; name: string }[]> {
     return this.request('GET', `/v1/projects/${enc(ref)}/functions`);
   }
 
@@ -99,7 +100,7 @@ export class ManagementClient {
     form.set(
       'metadata',
       JSON.stringify({
-        name: options.slug,
+        name: options.name ?? options.slug,
         entrypoint_path: options.entrypoint,
         verify_jwt: options.verifyJwt ?? false,
       }),

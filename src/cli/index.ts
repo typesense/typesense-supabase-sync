@@ -74,6 +74,10 @@ async function addTable(kit: SyncKit, options: AddTableOptions) {
 }
 
 function printStatus(status: SyncStatus) {
+  if (status.incomplete) {
+    p.log.warn('Installation incomplete. Run init again to resume, or uninstall to clean up.');
+    return;
+  }
   if (!status.installed) {
     p.log.warn('Not installed. Run `typesense-supabase-sync init`.');
     return;

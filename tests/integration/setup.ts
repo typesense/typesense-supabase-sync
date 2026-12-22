@@ -41,6 +41,9 @@ export function fakeManagement() {
   const calls: string[] = [];
   const secrets = new Set<string>();
   const functions = new Map<string, string>();
+  const names = new Map<string, string>();
+  const values = new Map<string, string>();
+  const failures = { deploy: false, lostResponse: false };
   const client = new ManagementClient({
     token: personalAccessToken('sbp_test'),
     fetch: async (input, init) => {
@@ -51,18 +54,29 @@ export function fakeManagement() {
         if (method === 'GET') return Response.json([...secrets].map((name) => ({ name })));
         const items = JSON.parse(String(init?.body));
         for (const item of items) {
-          if (method === 'DELETE') secrets.delete(item);
-          else secrets.add(item.name);
+          if (method === 'DELETE') {
+            secrets.delete(item);
+            values.delete(item);
+          } else {
+            secrets.add(item.name);
+            values.set(item.name, item.value);
+          }
         }
         return new Response(null, { status: 204 });
       }
       if (url.pathname.endsWith('/functions')) {
-        return Response.json([...functions].map(([slug, id]) => ({ slug, id })));
+        return Response.json(
+          [...functions].map(([slug, id]) => ({ slug, id, name: names.get(slug) })),
+        );
       }
       if (url.pathname.endsWith('/functions/deploy')) {
         const slug = String(url.searchParams.get('slug'));
         const id = functions.get(slug) ?? crypto.randomUUID();
+        if (failures.deploy) throw new Error('deploy failed');
+        const form = init?.body as FormData;
+        names.set(slug, JSON.parse(String(form.get('metadata'))).name);
         functions.set(slug, id);
+        if (failures.lostResponse) throw new Error('lost response');
         return Response.json({ slug, id, version: 1 }, { status: 201 });
       }
       if (method === 'DELETE' && url.pathname.includes('/functions/')) {
@@ -72,7 +86,7 @@ export function fakeManagement() {
       throw new Error('Unexpected Management API request');
     },
   });
-  return { client, calls, secrets, functions };
+  return { client, calls, secrets, functions, values, failures };
 }
 
 export async function freePort(): Promise<number> {

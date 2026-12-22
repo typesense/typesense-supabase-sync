@@ -93,7 +93,7 @@ beforeAll(async () => {
 afterAll(async () => {
   try {
     if (ownsFixture) {
-      if ((await kit.status()).installed) await kit.uninstall();
+      await kit.uninstall();
       await kit.typesense.deleteCollection(COLLECTION);
       await sql(`drop table public.${TABLE}`);
     }
@@ -700,6 +700,33 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect([...management.functions]).toEqual([['typesense-sync', 'preexisting']]);
     expect([...management.secrets]).toEqual(['OTHER_SECRET']);
     expect(management.calls).toContain('DELETE /v1/projects/local/functions/custom-sync');
+  });
+
+  it('resumes or cleans up an interrupted first deployment, and keeps upgrade secrets aligned', async () => {
+    const remote = fakeManagement();
+    const local = new SyncKit({
+      projectRef: 'local',
+      sql,
+      management: remote.client,
+      typesense: TYPESENSE,
+    });
+    remote.failures.lostResponse = true;
+    await expect(local.install()).rejects.toThrow('lost response');
+    expect(await local.status()).toMatchObject({ installed: false, incomplete: true });
+    await expect(local.addTable({ table: TABLE })).rejects.toThrow('Complete installation');
+    await local.uninstall();
+    expect(remote.functions.size).toBe(0);
+    await expect(local.install()).rejects.toThrow('lost response');
+    remote.failures.lostResponse = false;
+    await local.install();
+    expect(await local.status()).toMatchObject({ installed: true, incomplete: false });
+    remote.failures.deploy = true;
+    await expect(local.install()).rejects.toThrow('deploy failed');
+    const [row] =
+      await db`select decrypted_secret = ${remote.values.get('TYPESENSE_SYNC_SECRET') ?? ''} as aligned
+      from vault.decrypted_secrets v join typesense_sync.settings s on s.secret_id=v.id`;
+    expect(row?.aligned).toBe(true);
+    await local.uninstall();
   });
 
   it('keeps unrelated objects added to the sync schema after install', async () => {

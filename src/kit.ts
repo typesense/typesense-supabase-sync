@@ -89,6 +89,7 @@ export interface TableStatus {
 
 export interface SyncStatus {
   installed: boolean;
+  incomplete: boolean;
   schemaVersion: number;
   latestSchemaVersion: number;
   installedKitVersion: string | null;
@@ -104,10 +105,23 @@ export const SECRET_NAMES = {
 
 interface Installation {
   installation_id: string;
+  configured: boolean;
   target: DeliveryTarget['type'];
   function_slug: string | null;
   function_id: string | null;
   secret_names: string[];
+}
+
+// Persist an installation-specific display name on the remote side, so a
+// lost deploy response can be recovered before we know the function ID.
+function functionName(installation: Installation): string {
+  return `typesense-sync-${installation.installation_id}`;
+}
+
+function ownsFunction(installation: Installation, fn: { id: string; name: string }): boolean {
+  return installation.function_id
+    ? installation.function_id === fn.id
+    : functionName(installation) === fn.name;
 }
 
 /**
@@ -143,18 +157,20 @@ export class SyncKit {
 
   async #installation(): Promise<Installation | undefined> {
     const [installation] = await this.#sql<Installation>(
-      'select * from typesense_sync.installation',
+      `select * from typesense_sync.installation
+       cross join (select exists (select 1 from typesense_sync.settings) as configured) state`,
     );
     return installation;
   }
 
   async #requireInstallation(): Promise<Installation> {
     const installation = await this.#installation();
-    if (!installation) throw new Error('Complete installation before managing collections');
+    if (!installation?.configured)
+      throw new Error('Complete installation before managing collections');
     return installation;
   }
 
-  async #reserveTarget(target: DeliveryTarget, slug: string | null): Promise<void> {
+  async #reserveTarget(target: DeliveryTarget, slug: string | null): Promise<Installation> {
     const existing = await this.#installation();
     if (existing && (existing.target !== target.type || existing.function_slug !== slug)) {
       throw new Error('Uninstall before changing the delivery target or Edge Function slug');
@@ -163,13 +179,15 @@ export class SyncKit {
     if (target.type === 'edge-function') {
       const functions = await this.#management.listFunctions(this.#ref);
       const found = functions.find((fn) => fn.slug === slug);
-      if (found && found.id !== existing?.function_id) {
+      if (found && (!existing || !ownsFunction(existing, found))) {
         throw new Error(`Edge Function "${slug}" already exists outside this installation`);
       }
       const secrets = await this.#management.listSecrets(this.#ref);
       const conflict = names.find(
         (name) => !existing?.secret_names.includes(name) && secrets.some((s) => s.name === name),
       );
+      if (existing?.configured && !secrets.some((s) => s.name === SECRET_NAMES.secret))
+        throw new Error('Missing shared function secret. Restore it from Vault or reinstall.');
       if (conflict)
         throw new Error(`Secret "${conflict}" already exists outside this installation`);
     }
@@ -179,6 +197,9 @@ export class SyncKit {
         values (${literal(target.type)}, ${literal(slug)}, ${textArray(names)})
       `);
     }
+    const reserved = existing ?? (await this.#installation());
+    if (!reserved) throw new Error('Could not reserve installation');
+    return reserved;
   }
 
   /** Installs or upgrades the database objects and the delivery target. Idempotent. */
@@ -191,21 +212,22 @@ export class SyncKit {
     this.#progress({ step: 'migrate', message: 'Applying database migrations' });
     const applied = await migrate(this.#sql);
     let endpoint: string;
-    let secret: string;
+    let secret: string | null;
     if (target.type === 'edge-function') {
       const slug = target.slug ?? FUNCTION_SLUG;
       if (!slug) throw new Error('Missing Edge Function slug');
-      await this.#reserveTarget(target, slug);
-      secret = randomSecret();
+      const installation = await this.#reserveTarget(target, slug);
+      secret = installation.configured ? null : randomSecret();
       this.#progress({ step: 'secrets', message: 'Storing Edge Function secrets' });
       await this.#management.setSecrets(this.#ref, {
         [SECRET_NAMES.url]: this.#config.url,
         [SECRET_NAMES.apiKey]: this.#config.apiKey,
-        [SECRET_NAMES.secret]: secret,
+        ...(secret ? { [SECRET_NAMES.secret]: secret } : {}),
       });
       this.#progress({ step: 'function', message: `Deploying Edge Function "${slug}"` });
       const deployed = await this.#management.deployFunction(this.#ref, {
         slug,
+        name: functionName(installation),
         entrypoint: FUNCTION_ENTRYPOINT,
         files: [...functionFiles],
         verifyJwt: false,
@@ -219,6 +241,7 @@ export class SyncKit {
       endpoint = `${base.replace(/\/+$/, '')}/${slug}`;
     } else {
       await this.#reserveTarget(target, null);
+      if (!target.secret) throw new Error('Missing endpoint secret');
       endpoint = target.url;
       secret = target.secret;
     }
@@ -380,6 +403,7 @@ export class SyncKit {
     if (schemaVersion === 0) {
       return {
         installed: false,
+        incomplete: false,
         schemaVersion,
         latestSchemaVersion: LATEST_SCHEMA_VERSION,
         installedKitVersion: null,
@@ -399,7 +423,8 @@ export class SyncKit {
       `select * from typesense_sync.status ${where} order by source`,
     );
     return {
-      installed: true,
+      installed: !!settings,
+      incomplete: !settings,
       schemaVersion,
       latestSchemaVersion: LATEST_SCHEMA_VERSION,
       installedKitVersion: settings?.kit_version ?? null,
@@ -513,7 +538,7 @@ export class SyncKit {
   /** Removes triggers, the schema, the cron job, secrets and the Edge Function. */
   async uninstall(options: { dropCollections?: boolean; slug?: string } = {}): Promise<void> {
     const status = await this.status();
-    if (!status.installed) return;
+    if (!status.installed && !status.incomplete) return;
     const installation = await this.#installation();
     if (options.slug && options.slug !== installation?.function_slug) {
       throw new Error('Edge Function slug does not match this installation');
@@ -525,7 +550,7 @@ export class SyncKit {
       this.#progress({ step: 'function', message: 'Deleting Edge Function and secrets' });
       const functions = await this.#management.listFunctions(this.#ref);
       const owned = functions.find((fn) => fn.slug === installation.function_slug);
-      if (owned && owned.id === installation.function_id) {
+      if (owned && ownsFunction(installation, owned)) {
         await this.#management.deleteFunction(this.#ref, owned.slug);
       }
       const secrets = await this.#management.listSecrets(this.#ref);

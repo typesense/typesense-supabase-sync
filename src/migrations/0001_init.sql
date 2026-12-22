@@ -487,8 +487,14 @@ begin
   select endpoint_id, secret_id into v_endpoint_id, v_secret_id from typesense_sync.settings for update;
   if found then
     perform vault.update_secret(v_endpoint_id, p_endpoint);
-    perform vault.update_secret(v_secret_id, p_secret);
+    -- A redeploy keeps the shared secret on both sides, even if deployment fails.
+    if p_secret is not null then
+      perform vault.update_secret(v_secret_id, p_secret);
+    end if;
   else
+    if p_secret is null or p_secret = '' then
+      raise exception 'A shared secret is required';
+    end if;
     v_endpoint_id := vault.create_secret(p_endpoint, 'typesense_sync_endpoint', 'typesense-supabase-sync');
     v_secret_id := vault.create_secret(p_secret, 'typesense_sync_secret', 'typesense-supabase-sync');
   end if;

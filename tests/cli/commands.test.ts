@@ -17,6 +17,8 @@ async function run(args: string[], failed = 0, yes = true) {
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify(data));
     };
+    if (path.endsWith('/secrets') && req.method === 'GET')
+      return json([{ name: 'TYPESENSE_SYNC_SECRET' }]);
     if (path === '/health') return json({ ok: true });
     if (path.includes('/functions/deploy')) return json({ slug: 'typesense-sync', id: 'fn' });
     if (path === '/collections/products') return json({ name: 'products', fields: [] });
@@ -39,7 +41,8 @@ async function run(args: string[], failed = 0, yes = true) {
             installation_id: 'fixture',
             target: 'edge-function',
             function_slug: 'typesense-sync',
-            secret_names: [],
+            secret_names: ['TYPESENSE_SYNC_SECRET'],
+            configured: true,
           },
         ]);
       }
