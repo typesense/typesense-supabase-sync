@@ -29,7 +29,7 @@ flowchart LR
 - **Capture.** An `AFTER INSERT OR UPDATE OR DELETE` trigger writes each change to `typesense_sync.outbox`. A newer change replaces any undelivered one for the same row. Updates that don't touch synced columns are ignored.
 - **Dispatch.** A statement-level trigger sends the transaction's changes with `pg_net`. The HTTP request is only queued if the transaction commits, so rolled-back writes never reach Typesense.
 - **Acknowledge.** The Edge Function upserts in bulk (JSONL import) and deletes by id, then replies with any events that failed. Every few seconds the cron job reads the `pg_net` responses, deletes delivered events, and reschedules failures with exponential backoff. Requests that time out or get lost are retried as well.
-- **Ordering.** Only the oldest undelivered event of a document can be in flight, so an older version never overwrites a newer one.
+- **Ordering.** The outbox dispatches the oldest pending event for each document first. The Edge Function shares a single deadline across a batch, capped at 25 seconds and 85% of the configured pg_net timeout.
 - **Backfill.** Each page locks its source rows for reading while it queues the documents. Concurrent edits or deletes may briefly wait for that page. Use a smaller `pageSize` with `kit.backfill()` on busy tables.
 - **Cron history.** Once an hour the sync job removes its own completed runs older than seven days from `cron.job_run_details`.
 
@@ -152,7 +152,7 @@ await kit.install({
 - `TRUNCATE` isn't captured. Run `backfill` after recreating the collection.
 - New columns aren't synced automatically. Run `add` again to pick them up, after updating the collection schema if needed.
 - Composite primary keys need `--id-column` pointing at a unique column.
-- Delivery is at-least-once, and upserts make redelivery harmless.
+- Delivery is at least once. A timeout can occur after Typesense accepts a write. Aborting a request cannot cancel work already accepted by the server. If late writes cause drift, backfill affected records or rebuild the collection to clear stale deletions.
 
 ## Development
 

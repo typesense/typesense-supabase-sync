@@ -30,18 +30,25 @@ export interface HandlerOptions {
 const DELETE_CHUNK = 100;
 
 export function createHandler(options: HandlerOptions): (req: Request) => Promise<Response> {
-  const typesense = createTypesenseClient({
-    url: options.typesenseUrl,
-    apiKey: options.typesenseApiKey,
-    fetch: options.fetch,
-  });
-  const schemas = new SchemaCache(typesense, options.schemaTtlMs ?? 60_000);
+  const schemas = new SchemaCache(options.schemaTtlMs ?? 60_000);
 
   return async (req) => {
     if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405);
     if (!safeEqual(req.headers.get(SECRET_HEADER) ?? '', options.secret)) {
       return json({ error: 'unauthorized' }, 401);
     }
+
+    // Leave pg_net time to receive the response. All calls in this batch
+    // share one deadline, including schema lookups and sequential deletes.
+    const timeout = Number(req.headers.get('x-typesense-sync-timeout-ms'));
+    const budget = timeout > 0 ? Math.max(1, Math.floor(timeout * 0.85)) : 25_000;
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(Math.min(budget, 25_000))]);
+    const typesense = createTypesenseClient({
+      url: options.typesenseUrl,
+      apiKey: options.typesenseApiKey,
+      fetch: options.fetch,
+      signal,
+    });
 
     let events: SyncEvent[];
     try {
@@ -70,7 +77,7 @@ async function apply(
 
   let types: FieldTypes | null;
   try {
-    types = await schemas.get(collection);
+    types = await schemas.get(typesense, collection);
   } catch (error) {
     return failAll(events, error);
   }
@@ -124,15 +131,12 @@ async function apply(
 class SchemaCache {
   readonly #entries = new Map<string, { types: FieldTypes | null; expires: number }>();
 
-  constructor(
-    private readonly typesense: TypesenseClient,
-    private readonly ttlMs: number,
-  ) {}
+  constructor(private readonly ttlMs: number) {}
 
-  async get(collection: string): Promise<FieldTypes | null> {
+  async get(typesense: TypesenseClient, collection: string): Promise<FieldTypes | null> {
     const cached = this.#entries.get(collection);
     if (cached && cached.expires > Date.now()) return cached.types;
-    const schema = await this.typesense.getCollection(collection);
+    const schema = await typesense.getCollection(collection);
     const types = schema ? new Map(schema.fields.map((field) => [field.name, field.type])) : null;
     this.#entries.set(collection, { types, expires: Date.now() + (types ? this.ttlMs : 5_000) });
     return types;

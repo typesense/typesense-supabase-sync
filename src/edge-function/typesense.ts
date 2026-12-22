@@ -5,6 +5,8 @@ export interface TypesenseConfig {
   url: string;
   apiKey: string;
   fetch?: typeof fetch;
+  /** Shared deadline for a batch. Defaults to 30 seconds per request. */
+  signal?: AbortSignal;
 }
 
 export class TypesenseError extends Error {
@@ -58,8 +60,11 @@ export function createTypesenseClient(config: TypesenseConfig) {
       headers['content-type'] = 'text/plain';
       body = init.text;
     }
-    const res = await fetchFn(`${base}${path}`, { method, headers, body });
+    const signal = config.signal ?? AbortSignal.timeout(30_000);
+    signal.throwIfAborted();
+    const res = await fetchFn(`${base}${path}`, { method, headers, body, signal });
     const text = await res.text();
+    signal.throwIfAborted();
     if (!res.ok && !(init.allow404 && res.status === 404)) {
       throw new TypesenseError(res.status, errorMessage(text));
     }

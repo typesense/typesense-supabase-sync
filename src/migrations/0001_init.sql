@@ -207,6 +207,7 @@ begin
       headers := jsonb_build_object(
         'content-type', 'application/json',
         'x-typesense-sync-secret', coalesce(v_secret, ''),
+        'x-typesense-sync-timeout-ms', s.request_timeout_ms::text,
         'x-typesense-sync-version', s.kit_version
       ),
       timeout_milliseconds := s.request_timeout_ms

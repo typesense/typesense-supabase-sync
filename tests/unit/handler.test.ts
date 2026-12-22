@@ -120,6 +120,60 @@ describe('edge function handler', () => {
     expect(res.status).toBe(400);
   });
 
+  it('shares a deadline, ignores late successes and stops issuing deletes after timeout', async () => {
+    const signals: (AbortSignal | undefined | null)[] = [];
+    const fetchFn: typeof fetch = async (_url, init) => {
+      signals.push(init?.signal);
+      if (init?.method === 'GET') return Response.json(schema);
+      // Simulate a transport that completes the request even after cancellation.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return Response.json({ success: true });
+    };
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: fetchFn,
+    });
+    const req = post([
+      { id: 1, collection: 'products', op: 'upsert', document_id: '1', document: { id: '1' } },
+      { id: 2, collection: 'products', op: 'delete', document_id: '2', document: null },
+    ]);
+    req.headers.set('x-typesense-sync-timeout-ms', '50');
+    const reply = await (await handle(req)).json();
+    expect(signals).toHaveLength(2);
+    expect(signals[0]).toBe(signals[1]);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(reply.processed).toBe(0);
+    expect(reply.failed).toMatchObject([{ id: 1 }, { id: 2 }]);
+  });
+
+  it('aborts a stalled schema fetch and leaves the next request usable', async () => {
+    let stalled = true;
+    const { fetchFn } = fakeTypesense();
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      fetch: (url, init) => {
+        if (!stalled) return fetchFn(url, init);
+        stalled = false;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      },
+    });
+    const events: SyncEvent[] = [
+      { id: 1, collection: 'products', op: 'delete', document_id: '1', document: null },
+    ];
+    const req = post(events);
+    req.headers.set('x-typesense-sync-timeout-ms', '50');
+    expect(await (await handle(req)).json()).toMatchObject({ processed: 0, failed: [{ id: 1 }] });
+    expect(await (await handle(post(events))).json()).toEqual({ processed: 1, failed: [] });
+  }, 3000);
+
   it('rejects invalid upserts and duplicate event ids before writing any documents', async () => {
     const { fetchFn, requests } = fakeTypesense();
     const handle = createHandler({
