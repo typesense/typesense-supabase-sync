@@ -137,6 +137,43 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect(await rawDocument()).toContain('"external_id":-9007199254740993');
   });
 
+  it('captures RLS writes without exposing the sync schema or unselected columns', async () => {
+    const table = `${TABLE}_rls`;
+    await sql(`
+      create table public.${table} (id int primary key, title text, internal text);
+      alter table public.${table} enable row level security;
+      grant select, insert, update, delete on public.${table} to anon, authenticated;
+      create policy fixture on public.${table} for all to anon, authenticated
+        using (true) with check (true);
+    `);
+    const read = () =>
+      fetch(`${TYPESENSE.url}/collections/${table}/documents/1`, {
+        headers: { 'x-typesense-api-key': TYPESENSE.apiKey },
+      });
+    try {
+      await kit.addTable({ table, columns: ['title'] });
+      await db.begin(async (tx) => {
+        await tx`set local role anon`;
+        const [row] = await tx`select has_schema_privilege('typesense_sync', 'usage') as allowed`;
+        expect(row?.allowed).toBe(false);
+        await tx`insert into public.${tx(table)} values (1, 'public', 'omitted')`;
+      });
+      await drain();
+      expect(await (await read()).json()).toEqual({ id: '1', title: 'public' });
+      await db.begin(async (tx) => {
+        await tx`set local role authenticated`;
+        const [row] = await tx`select has_schema_privilege('typesense_sync', 'usage') as allowed`;
+        expect(row?.allowed).toBe(false);
+        await tx`delete from public.${tx(table)} where id = 1`;
+      });
+      await drain();
+      expect((await read()).status).toBe(404);
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table public.${table}`);
+    }
+  });
+
   it('checks document ID constraints before any collection or trigger is created', async () => {
     const table = `${TABLE}_ids`;
     await sql(`create table public.${table} (
