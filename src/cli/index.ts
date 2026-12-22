@@ -200,7 +200,11 @@ const backfill = defineCommand({
       () => kit.backfill(args.table),
       (n) => `Queued ${n} rows`,
     );
-    if (args.wait) await task('Delivering', () => kit.waitForIdle({ timeoutMs: 3_600_000 }));
+    if (args.wait) {
+      await task('Delivering', () =>
+        kit.waitForIdle({ table: args.table, throwOnFailed: true, timeoutMs: 3_600_000 }),
+      );
+    }
   },
 });
 

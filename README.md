@@ -50,7 +50,7 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 | `init [--tables a,b]`                                                      | Install into a project and optionally sync tables   |
 | `add <table> [--collection] [--id-column] [--columns a,b] [--no-backfill]` | Sync a table                                        |
 | `remove <table> [--drop-collection]`                                       | Stop syncing a table                                |
-| `backfill <table> [--wait]`                                                | Re-index every row                                  |
+| `backfill <table> [--wait]`                                                | Re-index rows. `--wait` exits nonzero on failures   |
 | `status [--json]`                                                          | Backlog, failures and the last error per table      |
 | `retry`                                                                    | Retry changes that exhausted their attempts         |
 | `upgrade`                                                                  | Apply new migrations and redeploy the Edge Function |

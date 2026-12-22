@@ -295,6 +295,22 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('reports permanent failures when waiting for a table backfill', async () => {
+    await db`insert into typesense_sync.outbox (collection, document_id, op, status)
+      values (${COLLECTION}, 'failed1', 'delete', 'failed'),
+             (${COLLECTION}, 'failed2', 'delete', 'failed')`;
+    try {
+      const table = `public.${TABLE}`;
+      expect((await kit.waitForIdle({ table })).tables[0]?.failed).toBe(2);
+      await expect(kit.waitForIdle({ table, throwOnFailed: true })).rejects.toThrow('2 failed');
+      await expect(kit.waitForIdle({ table: 'typesense_sync.outbox' })).rejects.toThrow(
+        'no longer synced',
+      );
+    } finally {
+      await db`delete from typesense_sync.outbox where document_id in ('failed1', 'failed2')`;
+    }
+  });
+
   it('retries failed deliveries', async () => {
     await kit.typesense.deleteCollection(COLLECTION);
     await sql(`update public.${TABLE} set price = 31 where title = 'Kettle'`);

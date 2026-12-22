@@ -253,7 +253,7 @@ export class SyncKit {
     if (options.dropCollection && collection) await this.typesense.deleteCollection(collection);
   }
 
-  async status(): Promise<SyncStatus> {
+  async status(table?: string): Promise<SyncStatus> {
     const versions = await appliedVersions(this.#sql);
     const schemaVersion = Math.max(0, ...versions);
     if (schemaVersion === 0) {
@@ -269,8 +269,9 @@ export class SyncKit {
     const [settings] = await this.#sql<{ kit_version: string }>(
       'select kit_version from typesense_sync.settings',
     );
+    const where = table ? `where source = ${literal(qualifiedTable(table))}::regclass::text` : '';
     const tables = await this.#sql<TableStatus>(
-      'select * from typesense_sync.status order by source',
+      `select * from typesense_sync.status ${where} order by source`,
     );
     return {
       installed: true,
@@ -300,12 +301,28 @@ export class SyncKit {
 
   /** Waits until every captured change has been delivered (or has permanently failed). */
   async waitForIdle(
-    options: { timeoutMs?: number; intervalMs?: number } = {},
+    options: {
+      timeoutMs?: number;
+      intervalMs?: number;
+      table?: string;
+      throwOnFailed?: boolean;
+    } = {},
   ): Promise<SyncStatus> {
     const deadline = Date.now() + (options.timeoutMs ?? 120_000);
     for (;;) {
-      const status = await this.status();
-      if (status.tables.every((t) => t.pending === 0 && t.in_flight === 0)) return status;
+      const status = await this.status(options.table);
+      if (options.table && !status.tables.length) {
+        throw new Error(`${options.table} is no longer synced`);
+      }
+      if (status.tables.every((t) => t.pending === 0 && t.in_flight === 0)) {
+        const failed = status.tables.reduce((sum, t) => sum + t.failed, 0);
+        if (options.throwOnFailed && failed > 0) {
+          throw new Error(
+            `${failed} failed change(s) remain. Check status and run retry after fixing the cause.`,
+          );
+        }
+        return status;
+      }
       if (Date.now() > deadline) throw new Error('Timed out waiting for the outbox to drain');
       await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 1000));
     }
