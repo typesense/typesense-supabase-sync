@@ -85,11 +85,16 @@ export class ManagementClient {
     return this.request('GET', `/v1/projects/${enc(ref)}/secrets`);
   }
 
+  /** Scope: edge_functions:read */
+  listFunctions(ref: string): Promise<{ id: string; slug: string }[]> {
+    return this.request('GET', `/v1/projects/${enc(ref)}/functions`);
+  }
+
   /** Scope: edge_functions:write. Bundling happens on Supabase's side. */
   deployFunction(
     ref: string,
     options: DeployFunctionOptions,
-  ): Promise<{ slug: string; version: number }> {
+  ): Promise<{ id: string; slug: string; version: number }> {
     const form = new FormData();
     form.set(
       'metadata',

@@ -369,6 +369,39 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     `);
     expect(row).toEqual({ schema: null, triggers: '0', jobs: '0' });
     expect(await kit.typesense.getCollection(COLLECTION)).toBeNull();
-    expect(management.calls).toContain('DELETE /v1/projects/local/functions/typesense-sync');
+    expect(management.calls).toHaveLength(0);
+    await kit.uninstall();
+    expect(management.calls).toHaveLength(0);
+  });
+
+  it('protects existing functions and secrets and cleans up a custom deployment', async () => {
+    management.functions.set('typesense-sync', 'preexisting');
+    management.secrets.add('TYPESENSE_API_KEY');
+    const target = { type: 'edge-function', slug: 'custom-sync' } as const;
+    await expect(kit.install()).rejects.toThrow('Edge Function "typesense-sync" already exists');
+    await expect(kit.install({ target })).rejects.toThrow(
+      'Secret "TYPESENSE_API_KEY" already exists',
+    );
+    expect(management.calls.every((call) => call.startsWith('GET'))).toBe(true);
+    management.secrets.delete('TYPESENSE_API_KEY');
+    management.secrets.add('OTHER_SECRET');
+    await kit.install({ target });
+    expect((await kit.install({ target })).migrations).toEqual([]);
+    await expect(kit.install()).rejects.toThrow('changing the delivery target');
+    await expect(kit.uninstall({ slug: 'typesense-sync' })).rejects.toThrow('does not match');
+    expect(management.functions.has('custom-sync')).toBe(true);
+    await kit.uninstall();
+    expect([...management.functions]).toEqual([['typesense-sync', 'preexisting']]);
+    expect([...management.secrets]).toEqual(['OTHER_SECRET']);
+    expect(management.calls).toContain('DELETE /v1/projects/local/functions/custom-sync');
+  });
+
+  it('preserves a replacement function with the same slug', async () => {
+    const target = { type: 'edge-function', slug: 'new-sync' } as const;
+    await kit.install({ target });
+    management.functions.set('new-sync', 'replacement');
+    await expect(kit.install({ target })).rejects.toThrow('already exists');
+    await kit.uninstall();
+    expect(management.functions.get('new-sync')).toBe('replacement');
   });
 });

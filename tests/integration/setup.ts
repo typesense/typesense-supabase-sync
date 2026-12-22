@@ -36,17 +36,43 @@ export function connect() {
   return { db, sql };
 }
 
-/** Management API stand-in that accepts every call. The database is reached directly. */
+/** Management API stand-in for deployment and cleanup. The database is reached directly. */
 export function fakeManagement() {
   const calls: string[] = [];
+  const secrets = new Set<string>();
+  const functions = new Map<string, string>();
   const client = new ManagementClient({
     token: personalAccessToken('sbp_test'),
     fetch: async (input, init) => {
-      calls.push(`${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`);
-      return Response.json({});
+      const url = new URL(String(input));
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url.pathname}`);
+      if (url.pathname.endsWith('/secrets')) {
+        if (method === 'GET') return Response.json([...secrets].map((name) => ({ name })));
+        const items = JSON.parse(String(init?.body));
+        for (const item of items) {
+          if (method === 'DELETE') secrets.delete(item);
+          else secrets.add(item.name);
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname.endsWith('/functions')) {
+        return Response.json([...functions].map(([slug, id]) => ({ slug, id })));
+      }
+      if (url.pathname.endsWith('/functions/deploy')) {
+        const slug = String(url.searchParams.get('slug'));
+        const id = functions.get(slug) ?? crypto.randomUUID();
+        functions.set(slug, id);
+        return Response.json({ slug, id, version: 1 }, { status: 201 });
+      }
+      if (method === 'DELETE' && url.pathname.includes('/functions/')) {
+        functions.delete(String(url.pathname.split('/').at(-1)));
+        return new Response(null, { status: 204 });
+      }
+      throw new Error('Unexpected Management API request');
     },
   });
-  return { client, calls };
+  return { client, calls, secrets, functions };
 }
 
 export async function freePort(): Promise<number> {

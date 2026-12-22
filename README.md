@@ -135,7 +135,7 @@ await kit.install({
 ```
 
 - Tokens are refreshed before they expire, and once more after a `401`. When that fails, `AuthorizationRevokedError` is thrown, which means the user revoked access.
-- `REQUIRED_OAUTH_SCOPES` lists the scopes to configure on the OAuth app.
+- `REQUIRED_OAUTH_SCOPES` lists the scopes to configure on the OAuth app. The Edge Function target needs read and write access to functions and secrets so it can check ownership before deploying or removing resources. An external endpoint needs neither.
 - With `target: { type: 'endpoint' }`, the database delivers to a URL you host instead of the bundled Edge Function. That endpoint has to speak the same protocol, so `createHandler` from this package can serve it as-is.
 - A successful endpoint response must be HTTP 2xx with JSON such as `{"processed":1,"failed":[{"id":42,"error":"invalid field"}]}`. Count only successful events in `processed`. Each failure must include its unique outbox event ID and error message. An incomplete or invalid response retries the whole batch.
 - Edge Function sources and SQL migrations are bundled as strings, so installs need no filesystem access.
@@ -144,6 +144,7 @@ await kit.install({
 
 - Row Level Security doesn't apply in Typesense. Only sync columns that are safe to search, or use [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) to filter per user or tenant.
 - The Typesense admin key is stored as an Edge Function secret. The function URL and shared secret are stored in Vault.
+- Installation refuses conflicting function names and secrets. Uninstall uses the saved function ID, slug, secret names and Vault IDs. Changing delivery targets or slugs requires uninstalling first.
 - The Edge Function is deployed with `verify_jwt = false` and only accepts requests carrying the shared secret.
 - `anon` and `authenticated` have no access to the `typesense_sync` schema.
 

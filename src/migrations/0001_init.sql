@@ -8,9 +8,22 @@
 create extension if not exists pg_net with schema extensions;
 create extension if not exists pg_cron;
 
+-- Record ownership before deploying to allow cleanup after a partial install.
+create table typesense_sync.installation (
+  id boolean primary key default true check (id),
+  installation_id uuid not null default gen_random_uuid(),
+  target text not null check (target in ('edge-function', 'endpoint')),
+  function_slug text,
+  function_id text,
+  secret_names text[] not null,
+  check ((target = 'edge-function') = (function_slug is not null))
+);
+
 create table typesense_sync.settings (
   id boolean primary key default true check (id),
   kit_version text not null,
+  endpoint_id uuid not null,
+  secret_id uuid not null,
   cron_job_id bigint not null,
   last_cron_cleanup timestamptz,
   batch_size int not null default 250 check (batch_size > 0),
@@ -48,6 +61,7 @@ create index outbox_due_idx on typesense_sync.outbox (next_attempt_at, id) where
 create index outbox_request_idx on typesense_sync.outbox (request_id) where status = 'in_flight';
 create index outbox_xact_idx on typesense_sync.outbox (xact_id) where status = 'pending';
 
+alter table typesense_sync.installation enable row level security;
 alter table typesense_sync.settings enable row level security;
 alter table typesense_sync.tables enable row level security;
 alter table typesense_sync.outbox enable row level security;
@@ -155,9 +169,9 @@ begin
     return 0;
   end if;
 
-  select decrypted_secret into v_url from vault.decrypted_secrets where name = 'typesense_sync_endpoint';
-  select decrypted_secret into v_secret from vault.decrypted_secrets where name = 'typesense_sync_secret';
-  if v_url is null then
+  select decrypted_secret into v_url from vault.decrypted_secrets where id = s.endpoint_id;
+  select decrypted_secret into v_secret from vault.decrypted_secrets where id = s.secret_id;
+  if v_url is null or v_secret is null then
     return 0;
   end if;
 
@@ -403,24 +417,6 @@ $$;
 
 -- Management -----------------------------------------------------------------
 
-create function typesense_sync.set_secret(p_name text, p_value text)
-returns void
-language plpgsql
-security definer
-set search_path = ''
-as $$
-declare
-  v_id uuid;
-begin
-  select id into v_id from vault.secrets where name = p_name;
-  if v_id is null then
-    perform vault.create_secret(p_value, p_name, 'typesense-supabase-sync');
-  else
-    perform vault.update_secret(v_id, p_value);
-  end if;
-end;
-$$;
-
 create function typesense_sync.configure(
   p_endpoint text,
   p_secret text,
@@ -432,6 +428,9 @@ language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_endpoint_id uuid;
+  v_secret_id uuid;
 begin
   if exists (
     select 1 from cron.job j
@@ -440,13 +439,20 @@ begin
   ) then
     raise exception 'A cron job named typesense-sync already exists';
   end if;
-  insert into typesense_sync.settings (id, kit_version, cron_job_id)
-  values (true, p_kit_version, cron.schedule('typesense-sync', p_schedule, 'select typesense_sync.tick()'))
+  select endpoint_id, secret_id into v_endpoint_id, v_secret_id from typesense_sync.settings for update;
+  if found then
+    perform vault.update_secret(v_endpoint_id, p_endpoint);
+    perform vault.update_secret(v_secret_id, p_secret);
+  else
+    v_endpoint_id := vault.create_secret(p_endpoint, 'typesense_sync_endpoint', 'typesense-supabase-sync');
+    v_secret_id := vault.create_secret(p_secret, 'typesense_sync_secret', 'typesense-supabase-sync');
+  end if;
+
+  insert into typesense_sync.settings (id, kit_version, endpoint_id, secret_id, cron_job_id)
+  values (true, p_kit_version, v_endpoint_id, v_secret_id,
+    cron.schedule('typesense-sync', p_schedule, 'select typesense_sync.tick()'))
   on conflict (id) do update
   set kit_version = excluded.kit_version, cron_job_id = excluded.cron_job_id;
-
-  perform typesense_sync.set_secret('typesense_sync_endpoint', p_endpoint);
-  perform typesense_sync.set_secret('typesense_sync_secret', p_secret);
 end;
 $$;
 
@@ -623,7 +629,8 @@ begin
   perform cron.unschedule(j.jobid) from cron.job j
   join typesense_sync.settings s on s.cron_job_id = j.jobid
   where j.jobname = 'typesense-sync' and j.username = current_user;
-  delete from vault.secrets where name in ('typesense_sync_endpoint', 'typesense_sync_secret');
+  delete from vault.secrets v using typesense_sync.settings s
+  where v.id in (s.endpoint_id, s.secret_id);
 end;
 $$;
 

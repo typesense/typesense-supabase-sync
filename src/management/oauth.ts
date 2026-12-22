@@ -9,7 +9,9 @@ export const SUPABASE_API_URL = 'https://api.supabase.com';
  */
 export const REQUIRED_OAUTH_SCOPES = {
   'database:write': 'Install the sync schema, triggers and cron job',
+  'secrets:read': 'Check for conflicting Edge Function secrets',
   'secrets:write': 'Store the Typesense credentials for the Edge Function',
+  'edge_functions:read': 'Check Edge Function ownership',
   'edge_functions:write': 'Deploy the sync Edge Function (not needed with an external target)',
   'projects:read': 'List projects for a project picker',
 } as const;

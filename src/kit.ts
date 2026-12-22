@@ -97,6 +97,14 @@ export const SECRET_NAMES = {
   secret: 'TYPESENSE_SYNC_SECRET',
 } as const;
 
+interface Installation {
+  installation_id: string;
+  target: DeliveryTarget['type'];
+  function_slug: string | null;
+  function_id: string | null;
+  secret_names: string[];
+}
+
 /**
  * Installs and manages Supabase → Typesense sync for one project.
  *
@@ -128,20 +136,55 @@ export class SyncKit {
     return this.#sql<T>(query);
   }
 
+  async #installation(): Promise<Installation | undefined> {
+    const [installation] = await this.#sql<Installation>(
+      'select * from typesense_sync.installation',
+    );
+    return installation;
+  }
+
+  async #reserveTarget(target: DeliveryTarget, slug: string | null): Promise<void> {
+    const existing = await this.#installation();
+    if (existing && (existing.target !== target.type || existing.function_slug !== slug)) {
+      throw new Error('Uninstall before changing the delivery target or Edge Function slug');
+    }
+    const names = target.type === 'edge-function' ? Object.values(SECRET_NAMES) : [];
+    if (target.type === 'edge-function') {
+      const functions = await this.#management.listFunctions(this.#ref);
+      const found = functions.find((fn) => fn.slug === slug);
+      if (found && found.id !== existing?.function_id) {
+        throw new Error(`Edge Function "${slug}" already exists outside this installation`);
+      }
+      const secrets = await this.#management.listSecrets(this.#ref);
+      const conflict = names.find(
+        (name) => !existing?.secret_names.includes(name) && secrets.some((s) => s.name === name),
+      );
+      if (conflict)
+        throw new Error(`Secret "${conflict}" already exists outside this installation`);
+    }
+    if (!existing) {
+      await this.#sql(`
+        insert into typesense_sync.installation (target, function_slug, secret_names)
+        values (${literal(target.type)}, ${literal(slug)}, ${textArray(names)})
+      `);
+    }
+  }
+
   /** Installs or upgrades the database objects and the delivery target. Idempotent. */
   async install(options: InstallOptions = {}): Promise<{ endpoint: string; migrations: number[] }> {
     const target = options.target ?? { type: 'edge-function' };
 
     this.#progress({ step: 'typesense', message: 'Checking Typesense connection' });
-    await this.typesense.health();
+    if (!(await this.typesense.health())) throw new Error('Typesense is not ready');
 
     this.#progress({ step: 'migrate', message: 'Applying database migrations' });
     const applied = await migrate(this.#sql);
-
     let endpoint: string;
     let secret: string;
     if (target.type === 'edge-function') {
       const slug = target.slug ?? FUNCTION_SLUG;
+      if (!slug) throw new Error('Missing Edge Function slug');
+      await this.#reserveTarget(target, slug);
       secret = randomSecret();
       this.#progress({ step: 'secrets', message: 'Storing Edge Function secrets' });
       await this.#management.setSecrets(this.#ref, {
@@ -150,15 +193,21 @@ export class SyncKit {
         [SECRET_NAMES.secret]: secret,
       });
       this.#progress({ step: 'function', message: `Deploying Edge Function "${slug}"` });
-      await this.#management.deployFunction(this.#ref, {
+      const deployed = await this.#management.deployFunction(this.#ref, {
         slug,
         entrypoint: FUNCTION_ENTRYPOINT,
         files: [...functionFiles],
         verifyJwt: false,
       });
+      if (!deployed.id || deployed.slug !== slug)
+        throw new Error('Unexpected Edge Function response');
+      await this.#sql(
+        `update typesense_sync.installation set function_id = ${literal(deployed.id)}`,
+      );
       const base = target.functionsUrl ?? `https://${this.#ref}.supabase.co/functions/v1`;
       endpoint = `${base.replace(/\/+$/, '')}/${slug}`;
     } else {
+      await this.#reserveTarget(target, null);
       endpoint = target.url;
       secret = target.secret;
     }
@@ -339,26 +388,33 @@ export class SyncKit {
 
   /** Removes triggers, the schema, the cron job, secrets and the Edge Function. */
   async uninstall(options: { dropCollections?: boolean; slug?: string } = {}): Promise<void> {
-    const collections = (await this.status()).tables.map((t) => t.collection);
+    const status = await this.status();
+    if (!status.installed) return;
+    const installation = await this.#installation();
+    if (options.slug && options.slug !== installation?.function_slug) {
+      throw new Error('Edge Function slug does not match this installation');
+    }
+
+    // Keep ownership records until remote cleanup succeeds so uninstall can be retried.
+    if (installation?.target === 'edge-function') {
+      this.#progress({ step: 'function', message: 'Deleting Edge Function and secrets' });
+      const functions = await this.#management.listFunctions(this.#ref);
+      const owned = functions.find((fn) => fn.slug === installation.function_slug);
+      if (owned && owned.id === installation.function_id) {
+        await this.#management.deleteFunction(this.#ref, owned.slug);
+      }
+      const secrets = await this.#management.listSecrets(this.#ref);
+      const names = installation.secret_names.filter((name) =>
+        secrets.some((s) => s.name === name),
+      );
+      if (names.length) await this.#management.deleteSecrets(this.#ref, names);
+    }
 
     this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
-    await this.#sql(`
-      do $$
-      begin
-        if to_regprocedure('typesense_sync.teardown()') is not null then
-          perform typesense_sync.teardown();
-        end if;
-      end;
-      $$;
-      drop schema if exists typesense_sync cascade;
-    `);
-
-    this.#progress({ step: 'function', message: 'Deleting Edge Function and secrets' });
-    await this.#management.deleteFunction(this.#ref, options.slug ?? FUNCTION_SLUG);
-    await this.#management.deleteSecrets(this.#ref, Object.values(SECRET_NAMES));
+    await this.#sql('select typesense_sync.teardown(); drop schema typesense_sync cascade;');
 
     if (options.dropCollections) {
-      for (const collection of new Set(collections)) {
+      for (const { collection } of status.tables) {
         this.#progress({ step: 'collection', message: `Dropping collection "${collection}"` });
         await this.typesense.deleteCollection(collection);
       }
