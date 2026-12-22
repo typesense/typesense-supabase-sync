@@ -40,6 +40,14 @@ create table typesense_sync.tables (
   created_at timestamptz not null default now()
 );
 
+-- Store identifiers only. Plaintext key values never go through Postgres.
+create table typesense_sync.search_keys (
+  key_id bigint primary key,
+  cluster_url text not null,
+  description text not null,
+  collections text[] not null check (cardinality(collections) > 0)
+);
+
 create table typesense_sync.outbox (
   id bigint generated always as identity primary key,
   collection text not null,
@@ -64,6 +72,7 @@ create index outbox_xact_idx on typesense_sync.outbox (xact_id) where status = '
 alter table typesense_sync.installation enable row level security;
 alter table typesense_sync.settings enable row level security;
 alter table typesense_sync.tables enable row level security;
+alter table typesense_sync.search_keys enable row level security;
 alter table typesense_sync.outbox enable row level security;
 
 -- Document shape -------------------------------------------------------------

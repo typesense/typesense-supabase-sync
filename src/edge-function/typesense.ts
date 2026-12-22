@@ -127,6 +127,15 @@ export function createTypesenseClient(config: TypesenseConfig) {
       return JSON.parse((await request('POST', '/keys', { json: key })).body);
     },
 
+    async getKey(id: number): Promise<{ id: number; description: string } | null> {
+      const res = await request('GET', `/keys/${id}`, { allow404: true });
+      return res.status === 404 ? null : JSON.parse(res.body);
+    },
+
+    async deleteKey(id: number): Promise<void> {
+      await request('DELETE', `/keys/${id}`, { allow404: true });
+    },
+
     async health(): Promise<boolean> {
       const res = await request('GET', '/health');
       return (JSON.parse(res.body) as { ok: boolean }).ok;

@@ -398,6 +398,68 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     await kit.typesense.deleteCollection(COLLECTION);
   });
 
+  it('revokes only tracked keys on removal and uninstall, even if a name is reused', async () => {
+    await kit.install({ target: { type: 'endpoint', url: fn.url, secret: SECRET } });
+    const collection = `${COLLECTION}.public`;
+    const other = `${COLLECTION}_public`;
+    const options = { table: TABLE, collection, backfill: false, columns: ['title'] };
+    const search = async (name: string, value: string) => {
+      const res = await fetch(
+        `${TYPESENSE.url}/collections/${name}/documents/search?q=*&query_by=title`,
+        {
+          headers: { 'x-typesense-api-key': value },
+        },
+      );
+      await res.text();
+      return res.status;
+    };
+    const external = await kit.typesense.createKey({
+      description: 'External search key',
+      actions: ['documents:search'],
+      collections: [other],
+    });
+    try {
+      await kit.typesense.createCollection({
+        name: other,
+        fields: [{ name: 'title', type: 'string' }],
+      });
+      await kit.addTable(options);
+      await expect(kit.createSearchKey([])).rejects.toThrow('Specify a collection');
+      await expect(kit.createSearchKey([other])).rejects.toThrow('not synced');
+      const first = await kit.createSearchKey([collection]);
+      expect(await search(collection, first.value)).toBe(200);
+      expect(await search(other, first.value)).toBe(401);
+      const wrongCluster = new SyncKit({
+        projectRef: 'local',
+        management: management.client,
+        sql,
+        typesense: {
+          url: 'https://example.invalid',
+          apiKey: 'test',
+          fetch: async () => new Response(null, { status: 404 }),
+        },
+      });
+      await expect(wrongCluster.uninstall()).rejects.toThrow('original Typesense URL');
+      expect(await search(collection, first.value)).toBe(200);
+      await kit.removeTable(TABLE);
+      expect(await search(collection, first.value)).toBe(401);
+      await kit.addTable(options);
+      const next = await kit.createSearchKey([collection]);
+      expect(await search(collection, next.value)).toBe(200);
+      await kit.uninstall({ dropCollections: true });
+      await kit.typesense.createCollection({
+        name: collection,
+        fields: [{ name: 'title', type: 'string' }],
+      });
+      expect(await search(collection, next.value)).toBe(401);
+      expect(await search(other, external.value)).toBe(200);
+    } finally {
+      await kit.typesense.deleteKey(external.id);
+      await kit.typesense.deleteCollection(other);
+      await kit.typesense.deleteCollection(collection);
+    }
+  });
+
   it('protects existing functions and secrets and cleans up a custom deployment', async () => {
     management.functions.set('typesense-sync', 'preexisting');
     management.secrets.add('TYPESENSE_API_KEY');

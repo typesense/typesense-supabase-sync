@@ -147,6 +147,7 @@ await kit.install({
 - Row Level Security doesn't apply in Typesense. Only sync columns that are safe to search, or use [scoped search keys](https://typesense.org/docs/latest/api/api-keys.html#generate-scoped-search-key) to filter per user or tenant.
 - The Typesense admin key is stored as an Edge Function secret. The function URL and shared secret are stored in Vault.
 - Installation refuses conflicting function names and secrets. Uninstall uses the saved function ID, slug, secret names and Vault IDs. Changing delivery targets or slugs requires uninstalling first.
+- The kit records generated search key IDs, cluster addresses, descriptions and collection names in Postgres. Removing a table revokes every key issued by the kit for that collection, including multi-collection keys. Uninstall revokes all remaining tracked keys, even when you keep the collections. Keys created outside the kit are left alone.
 - The Edge Function is deployed with `verify_jwt = false` and only accepts requests carrying the shared secret.
 - `anon` and `authenticated` have no access to the `typesense_sync` schema.
 

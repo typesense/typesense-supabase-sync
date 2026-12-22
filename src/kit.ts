@@ -323,6 +323,7 @@ export class SyncKit {
     );
     const collection = rows[0]?.collection;
     if (!collection) return;
+    await this.#revokeSearchKeys(collection);
     if (options.dropCollection) {
       await this.#dropOwnedCollection(collection, await this.#requireInstallation());
     }
@@ -406,13 +407,61 @@ export class SyncKit {
     }
   }
 
-  /** A key that can only search the given collections, safe to ship to browsers. */
-  createSearchKey(collections: string[]): Promise<{ id: number; value: string }> {
-    return this.typesense.createKey({
-      description: `Search-only key for ${collections.join(', ')} (typesense-supabase-sync)`,
+  /** Grants access to every indexed row in these synced collections. RLS does not apply. */
+  async createSearchKey(collections: string[]): Promise<{ id: number; value: string }> {
+    const names = [...new Set(collections)];
+    if (!names.length || names.some((name) => !name.trim()))
+      throw new Error('Specify a collection');
+    const rows = await this.#sql<{ collection: string }>(
+      'select collection from typesense_sync.tables',
+    );
+    const unknown = names.find((name) => !rows.some((row) => row.collection === name));
+    if (unknown) throw new Error(`Collection "${unknown}" is not synced by this installation`);
+    const { installation_id } = await this.#requireInstallation();
+    const description = `Search-only key for ${names.join(', ')} (typesense-supabase-sync ${installation_id})`;
+    const key = await this.typesense.createKey({
+      description,
       actions: ['documents:search'],
-      collections,
+      // Typesense accepts regular expressions here. Treat each name literally.
+      collections: names.map((name) => `^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
     });
+    if (!Number.isSafeInteger(key.id)) throw new Error('Missing Typesense key ID');
+    try {
+      await this.#sql(`insert into typesense_sync.search_keys (key_id, cluster_url, description, collections)
+        values (${key.id}, ${literal(clusterUrl(this.#config.url))}, ${literal(description)}, ${textArray(names)})`);
+    } catch (error) {
+      await this.typesense.deleteKey(key.id);
+      throw error;
+    }
+    return key;
+  }
+
+  async #revokeSearchKeys(collection?: string): Promise<void> {
+    const where = collection ? `where ${literal(collection)} = any(collections)` : '';
+    const keys = await this.#sql<{
+      key_id: number | string;
+      cluster_url: string;
+      description: string;
+    }>(`select key_id, cluster_url, description from typesense_sync.search_keys ${where}`);
+    for (const row of keys) {
+      const id = Number(row.key_id);
+      if (!Number.isSafeInteger(id)) throw new Error('Invalid stored Typesense key ID');
+      const key = await this.typesense.getKey(id);
+      if (!key && clusterUrl(this.#config.url) !== row.cluster_url) {
+        throw new Error(
+          `Cannot confirm revocation of search key ${id}. Use the original Typesense URL.`,
+        );
+      }
+      if (key) {
+        if (key.id !== id || key.description !== row.description) {
+          throw new Error(
+            `Search key ${id} does not match this installation. Check the Typesense cluster.`,
+          );
+        }
+        await this.typesense.deleteKey(id);
+      }
+      await this.#sql(`delete from typesense_sync.search_keys where key_id = ${id}`);
+    }
   }
 
   /** Removes triggers, the schema, the cron job, secrets and the Edge Function. */
@@ -425,6 +474,7 @@ export class SyncKit {
     }
 
     // Keep ownership records until remote cleanup succeeds so uninstall can be retried.
+    await this.#revokeSearchKeys();
     if (installation?.target === 'edge-function') {
       this.#progress({ step: 'function', message: 'Deleting Edge Function and secrets' });
       const functions = await this.#management.listFunctions(this.#ref);
@@ -448,6 +498,11 @@ export class SyncKit {
     this.#progress({ step: 'database', message: 'Removing triggers, cron job and schema' });
     await this.#sql('select typesense_sync.teardown(); drop schema typesense_sync cascade;');
   }
+}
+
+function clusterUrl(url: string): string {
+  const { origin, pathname } = new URL(url);
+  return origin + pathname.replace(/\/+$/, '');
 }
 
 function tableName(table: string): string {
