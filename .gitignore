@@ -12,6 +12,3 @@ dist/
 .vscode/*
 !.vscode/extensions.json
 .idea
-
-# Notes
-supabase-typesense-integration.md
