@@ -5,6 +5,24 @@ export type FieldTypes = ReadonlyMap<string, string>;
 
 const LOCAL_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 
+// ES2024 typings omit JSON.rawJSON and the reviver's source argument.
+// Keep the original numeric token all the way through JSONL serialization.
+function exactInteger(source: string): unknown {
+  const { rawJSON } = JSON as JSON & { rawJSON?: (value: string) => unknown };
+  if (!rawJSON) throw new Error('Preserving large integers requires JSON.rawJSON');
+  return rawJSON(source);
+}
+
+export function parsePayload(text: string): unknown {
+  return JSON.parse(text, (_key, value, context?: { source?: string }) => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || Number.isSafeInteger(value)) {
+      return value;
+    }
+    if (!context?.source) throw new Error('Missing source for large integer');
+    return /^-?\d+$/.test(context.source) ? exactInteger(context.source) : value;
+  });
+}
+
 export function coerceDocument(
   document: Record<string, unknown>,
   types: FieldTypes,
@@ -33,7 +51,13 @@ function coerceScalar(value: unknown, type: string): unknown {
     case 'int32':
     case 'int64':
       if (typeof value === 'boolean') return value ? 1 : 0;
-      if (typeof value === 'string') return toInteger(value) ?? value;
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (/^[+-]?\d+$/.test(trimmed) && !Number.isSafeInteger(Number(trimmed))) {
+          return exactInteger(BigInt(trimmed).toString());
+        }
+        return toInteger(trimmed) ?? value;
+      }
       if (typeof value === 'number') return Math.trunc(value);
       return value;
     case 'float':
@@ -55,8 +79,7 @@ function coerceScalar(value: unknown, type: string): unknown {
 }
 
 /** Numeric strings become integers, timestamps and dates become Unix seconds. */
-function toInteger(value: string): number | undefined {
-  const trimmed = value.trim();
+function toInteger(trimmed: string): number | undefined {
   if (trimmed === '') return undefined;
   const numeric = Number(trimmed);
   if (Number.isFinite(numeric)) return Math.trunc(numeric);

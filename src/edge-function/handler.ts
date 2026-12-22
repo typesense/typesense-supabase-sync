@@ -1,7 +1,7 @@
 // Receives outbox batches from Postgres (via pg_net) and applies them to Typesense.
 // Runtime agnostic: only uses web standard APIs.
 
-import { coerceDocument, type FieldTypes } from './transform.ts';
+import { coerceDocument, type FieldTypes, parsePayload } from './transform.ts';
 import { createTypesenseClient, type TypesenseClient } from './typesense.ts';
 
 export const SECRET_HEADER = 'x-typesense-sync-secret';
@@ -45,7 +45,7 @@ export function createHandler(options: HandlerOptions): (req: Request) => Promis
 
     let events: SyncEvent[];
     try {
-      events = parseEvents(await req.json());
+      events = parseEvents(parsePayload(await req.text()));
     } catch (error) {
       return json({ error: `invalid payload: ${message(error)}` }, 400);
     }

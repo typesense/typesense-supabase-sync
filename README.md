@@ -78,6 +78,8 @@ Other types, such as `bytea`, `tsvector` and PostGIS types, are skipped. To cont
 
 Nullable columns become optional fields, and `null` values are omitted from documents.
 
+The Edge Function preserves exact `bigint` values, including arrays. JavaScript search clients can round integers beyond the safe range when parsing JSON. Use a string field in a custom collection for identifiers that clients must read exactly.
+
 ## Using it as a library
 
 The CLI is a thin wrapper around `SyncKit`, which works in any runtime with `fetch`:

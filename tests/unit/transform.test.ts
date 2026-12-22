@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@rstest/core';
-import { coerceDocument } from '../../src/edge-function/transform.ts';
+import { coerceDocument, parsePayload } from '../../src/edge-function/transform.ts';
 
 describe('coerceDocument', () => {
   const types = new Map([
@@ -50,5 +50,15 @@ describe('coerceDocument', () => {
 
   it('leaves unparseable values for Typesense to reject', () => {
     expect(coerceDocument({ stock: 'lots' }, types)).toEqual({ stock: 'lots' });
+  });
+
+  it('keeps integer tokens exact in nested data, arrays and custom string fields', () => {
+    const document = parsePayload(
+      '{"sku":9007199254740993,"nested":{"value":9223372036854775807},"ids":[-9223372036854775808,"9007199254740993",1]}',
+    ) as Record<string, unknown>;
+    const fields = new Map(types).set('ids', 'int64[]');
+    expect(JSON.stringify(coerceDocument(document, fields))).toBe(
+      '{"sku":"9007199254740993","nested":{"value":9223372036854775807},"ids":[-9223372036854775808,9007199254740993,1]}',
+    );
   });
 });
