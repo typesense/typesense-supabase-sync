@@ -32,7 +32,7 @@ flowchart LR
 - **Ordering.** Only the oldest undelivered event of a document can be in flight, so an older version never overwrites a newer one.
 - **Backfill.** Each page locks its source rows for reading while it queues the documents. Concurrent edits or deletes may briefly wait for that page. Use a smaller `pageSize` with `kit.backfill()` on busy tables.
 
-Writes never fail because of the sync. If dispatching fails, the change stays in the outbox and the cron job picks it up.
+If dispatch fails, the change stays in the outbox for the cron job. Capture runs in the same transaction as the application write. A capture error rolls back that write to prevent silent data loss. Remove the sync before dropping or renaming an ID column or changing its constraints.
 
 ## Requirements
 
@@ -59,7 +59,7 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 
 ## Schema mapping
 
-When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one.
+When the collection doesn't exist, it is created from the table's columns. The single-column primary key becomes the document `id` (as a string). Use `--id-column` for tables without one. The column must be `NOT NULL` and have an immediate, non-partial unique index on that column alone. If you select another column as the identifier, the original `id` field is omitted.
 
 | Postgres                                           | Typesense                        |
 | -------------------------------------------------- | -------------------------------- |

@@ -184,6 +184,9 @@ export class SyncKit {
       throw new Error(`${options.table} has no single-column primary key, pass idColumn`);
     }
 
+    await this.#sql(
+      `select typesense_sync.validate_table(${literal(table)}::regclass, ${literal(idColumn)})`,
+    );
     const inferred = inferCollectionSchema(collection, columns, {
       idColumn,
       include: options.columns,

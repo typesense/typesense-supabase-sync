@@ -31,7 +31,7 @@ export async function introspectTable(sql: SqlExecutor, table: string): Promise<
       et.typname as element_type,
       et.typcategory as element_category,
       a.attnotnull as not_null,
-      coalesce(a.attnum = any (pk.indkey::int2[]), false) as primary_key
+      coalesce(a.attnum = any ((pk.indkey::int2[])[0:pk.indnkeyatts-1]), false) as primary_key
     from pg_attribute a
     join pg_type t on t.oid = a.atttypid
     left join pg_type et on et.oid = t.typelem and t.typcategory = 'A'
@@ -116,7 +116,8 @@ export function inferCollectionSchema(
   const skipped: string[] = [];
 
   for (const column of columns) {
-    if (column.name === options.idColumn) continue;
+    // Typesense reserves "id" for the selected document identifier.
+    if (column.name === options.idColumn || column.name === 'id') continue;
     if (include && !include.has(column.name)) continue;
     const type = typesenseType(column);
     if (!type) {

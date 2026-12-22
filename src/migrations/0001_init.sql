@@ -414,6 +414,27 @@ begin
 end;
 $$;
 
+create function typesense_sync.validate_table(p_table regclass, p_id_column text)
+returns void
+language plpgsql stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not exists (
+    select 1
+    from pg_attribute a
+    join pg_index i on i.indrelid = a.attrelid and i.indkey[0] = a.attnum
+    where a.attrelid = p_table and a.attname = p_id_column
+      and a.attnum > 0 and not a.attisdropped and a.attnotnull
+      and i.indisunique and i.indimmediate and i.indisvalid and i.indisready
+      and i.indnkeyatts = 1 and i.indpred is null and i.indexprs is null
+  ) then
+    raise exception 'Document id "%" on % must be NOT NULL with an immediate, non-partial, single-column UNIQUE index', p_id_column, p_table;
+  end if;
+end;
+$$;
+
 create function typesense_sync.add_table(
   p_table regclass,
   p_collection text,
@@ -426,12 +447,9 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not exists (
-    select 1 from pg_attribute
-    where attrelid = p_table and attname = p_id_column and attnum > 0 and not attisdropped
-  ) then
-    raise exception 'column "%" does not exist on %', p_id_column, p_table;
-  end if;
+  -- Recheck the preflight under the same lock required by CREATE TRIGGER.
+  execute format('lock table %s in share row exclusive mode', p_table);
+  perform typesense_sync.validate_table(p_table, p_id_column);
 
   insert into typesense_sync.tables (source, collection, id_column, columns)
   values (p_table, p_collection, p_id_column, p_columns)

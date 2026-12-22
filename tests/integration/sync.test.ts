@@ -118,6 +118,34 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     expect(docs[0]).not.toHaveProperty('tags');
   });
 
+  it('checks document ID constraints before any collection or trigger is created', async () => {
+    const table = `${TABLE}_ids`;
+    await sql(`create table public.${table} (
+      slug text unique, code text not null, title text, id bigint not null,
+      primary key (id) include (title), unique(code, title)
+    );
+    create unique index on public.${table} (code) where title is not null;`);
+    try {
+      for (const idColumn of ['missing', 'slug', 'code']) {
+        await expect(kit.addTable({ table, idColumn })).rejects.toThrow('NOT NULL');
+      }
+      await expect(
+        sql(`select typesense_sync.add_table('public.${table}', '${table}', 'slug')`),
+      ).rejects.toThrow('NOT NULL');
+      expect(await kit.typesense.getCollection(table)).toBeNull();
+      await sql(`insert into public.${table} (code, id) values ('a', 1)`);
+      const added = await kit.addTable({ table, backfill: false });
+      expect(added.idColumn).toBe('id');
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`create unique index on public.${table} (code) include (title)`);
+      const custom = await kit.addTable({ table, idColumn: 'code', backfill: false });
+      expect(custom.columns).toEqual(['slug', 'title']);
+    } finally {
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table public.${table}`);
+    }
+  });
+
   it.each([-2, 1000])(
     'backfills across concurrent deletes and edits moving id -2 to %i',
     async (id) => {
