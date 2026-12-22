@@ -248,6 +248,26 @@ describe('Postgres → pg_net → Edge Function → Typesense', () => {
     }
   });
 
+  it('rejects aliases', async () => {
+    const table = `${TABLE}_alias`;
+    const alias = `${table}_view`;
+    await sql(`create table ${table}(id int primary key,title text)`);
+    const request = (method: string) =>
+      fetch(`${TYPESENSE.url}/aliases/${alias}`, {
+        method,
+        headers: { 'x-typesense-api-key': TYPESENSE.apiKey, 'content-type': 'application/json' },
+        body: method === 'PUT' ? JSON.stringify({ collection_name: COLLECTION }) : undefined,
+      });
+    try {
+      expect((await request('PUT')).ok).toBe(true);
+      await expect(kit.addTable({ table, collection: alias })).rejects.toThrow('aliases');
+    } finally {
+      await request('DELETE');
+      await kit.removeTable(table, { dropCollection: true });
+      await sql(`drop table ${table}`);
+    }
+  });
+
   it('checks document ID constraints before any collection or trigger is created', async () => {
     const table = `${TABLE}_ids`;
     await sql(`create table public.${table} (

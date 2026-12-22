@@ -146,6 +146,8 @@ class SchemaCache {
     const cached = this.#entries.get(collection);
     if (cached && cached.expires > Date.now()) return cached.types;
     const schema = await typesense.getCollection(collection);
+    if (schema && schema.name !== collection)
+      throw new Error('Collection aliases are not supported');
     const types = schema ? new Map(schema.fields.map((field) => [field.name, field.type])) : null;
     this.#entries.set(collection, { types, expires: Date.now() + (types ? this.ttlMs : 5_000) });
     return types;

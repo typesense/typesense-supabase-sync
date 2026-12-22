@@ -268,7 +268,13 @@ export class SyncKit {
     );
     let collectionCreated = false;
     const installation = await this.#requireInstallation();
-    if (!(await this.typesense.getCollection(collection))) {
+    const current = await this.typesense.getCollection(collection);
+    if (current && current.name !== collection)
+      throw new Error(`Collection aliases are not supported. Use "${current.name}" directly`);
+    const owner = current?.metadata?.typesense_supabase_sync;
+    if (owner !== undefined && owner !== installation.installation_id)
+      throw new Error('Collection belongs to another sync installation');
+    if (!current) {
       this.#progress({ step: 'collection', message: `Creating collection "${collection}"` });
       await this.typesense.createCollection({
         ...schema,

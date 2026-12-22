@@ -102,6 +102,31 @@ describe('edge function handler', () => {
     expect(requests.some((r) => r.url.endsWith('/documents/a%60b'))).toBe(true);
   });
 
+  it('stops writing after the collection is replaced by an alias', async () => {
+    const { fetchFn, requests } = fakeTypesense();
+    let replaced = false;
+    const handle = createHandler({
+      typesenseUrl: 'http://ts',
+      typesenseApiKey: 'k',
+      secret: 's3cret',
+      schemaTtlMs: 0,
+      fetch: (url, init) =>
+        replaced && init?.method === 'GET'
+          ? Promise.resolve(Response.json({ ...schema, name: 'other' }))
+          : fetchFn(url, init),
+    });
+    const events: SyncEvent[] = [
+      { id: 1, collection: 'products', op: 'delete', document_id: '1', document: null },
+    ];
+    expect(await (await handle(post(events))).json()).toEqual({ processed: 1, failed: [] });
+    replaced = true;
+    expect(await (await handle(post(events))).json()).toMatchObject({
+      processed: 0,
+      failed: [{ id: 1 }],
+    });
+    expect(requests.filter((r) => r.method === 'DELETE')).toHaveLength(1);
+  });
+
   it('rejects malformed payloads', async () => {
     const { fetchFn } = fakeTypesense();
     const handle = createHandler({

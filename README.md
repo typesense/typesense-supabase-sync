@@ -67,7 +67,7 @@ Every command accepts `--project-ref`, `--access-token`, `--typesense-url` and `
 
 ## Schema mapping
 
-Use one collection per source table. For tables with the same name in different schemas, use `add --collection` to give each a distinct collection. Remove an existing mapping before changing its collection or document ID.
+Use one physical collection per source table. Collection aliases and collections marked as owned by another installation are rejected. For tables with the same name in different schemas, use `add --collection` to give each a distinct collection. Remove an existing mapping before changing its collection or document ID.
 
 The kit marks collections it creates with an installation ID in `metadata.typesense_supabase_sync`. The `--drop-collection` and `--drop-collections` options only delete collections with that installation's marker. Pre-existing collections are preserved.
 
