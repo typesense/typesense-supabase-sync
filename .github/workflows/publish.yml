@@ -5,11 +5,17 @@ on:
     types: [published]
 
 permissions:
-  id-token: write # Required for OIDC
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   publish:
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write # Required for OIDC
     runs-on: ubuntu-latest
 
     steps:

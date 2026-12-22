@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -13,6 +14,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up minimum supported Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -39,11 +46,20 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Test built CLI
+        run: bun run test:cli
+
   integration:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -57,8 +73,8 @@ jobs:
 
       - name: Start Supabase Postgres and Typesense
         run: |
-          docker compose up -d --wait
-          timeout 60 bash -c 'until curl -sf localhost:8108/health; do sleep 1; done'
+          docker compose --env-file /dev/null up -d --wait
+          timeout 60 bash -c 'until curl -sf 127.0.0.1:8108/health; do sleep 1; done'
 
       - name: Install dependencies
         run: bun ci
